@@ -4,7 +4,16 @@ param(
     [string] $ClientName,
 
     [Parameter(Mandatory = $true)]
-    [string] $ServerAddr
+    [string] $ServerAddr,
+
+    [Parameter(Mandatory = $true)]
+    [string] $Token,
+
+    [int] $ServerPort = 7000,
+
+    [string] $TaskName,
+
+    [switch] $SkipDownload
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,18 +26,25 @@ if (-not $isAdmin) {
 }
 
 $version = "0.71.0"
-$token = "YOUR_TOKEN"
 $installDir = Join-Path $env:ProgramFiles "frp"
 $zipPath = Join-Path $env:TEMP "frp_${version}_windows_amd64.zip"
 $extractDir = Join-Path $env:TEMP "frp_${version}_windows_amd64"
 $url = "https://github.com/fatedier/frp/releases/download/v$version/frp_${version}_windows_amd64.zip"
+$frpcPath = Join-Path $installDir "frpc.exe"
 
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $extractDir
 
-Invoke-WebRequest -Uri $url -OutFile $zipPath
-Expand-Archive -Path $zipPath -DestinationPath $env:TEMP -Force
-Copy-Item -Force (Join-Path $extractDir "frpc.exe") (Join-Path $installDir "frpc.exe")
+if (-not $SkipDownload) {
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $extractDir
+
+    Invoke-WebRequest -Uri $url -OutFile $zipPath
+    Expand-Archive -Path $zipPath -DestinationPath $env:TEMP -Force
+    Copy-Item -Force (Join-Path $extractDir "frpc.exe") $frpcPath
+}
+
+if (-not (Test-Path $frpcPath)) {
+    throw "frpc.exe was not found at $frpcPath. Run without -SkipDownload or copy frpc.exe there first."
+}
 
 if ($ClientName -eq "A") {
     $proxyName = "win-a-rdp"
@@ -40,10 +56,14 @@ if ($ClientName -eq "A") {
 
 $config = @"
 serverAddr = "$ServerAddr"
-serverPort = 7000
+serverPort = $ServerPort
 
 auth.method = "token"
-auth.token = "$token"
+auth.token = "$Token"
+
+log.to = "C:\\Program Files\\frp\\frpc.log"
+log.level = "info"
+log.maxDays = 7
 
 [[proxies]]
 name = "$proxyName"
@@ -59,16 +79,24 @@ Set-Content -Path $configPath -Value $config -Encoding ascii
 Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0
 Enable-NetFirewallRule -Name "RemoteDesktop-*" -ErrorAction SilentlyContinue
 
-$taskName = "FRP Client"
-$action = New-ScheduledTaskAction -Execute (Join-Path $installDir "frpc.exe") -Argument "-c `"$configPath`""
+if (-not $TaskName) {
+    $TaskName = "FRP Client $ClientName"
+}
+
+if ($TaskName -ne "FRP Client") {
+    Stop-ScheduledTask -TaskName "FRP Client" -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName "FRP Client" -Confirm:$false -ErrorAction SilentlyContinue
+}
+
+$action = New-ScheduledTaskAction -Execute $frpcPath -Argument "-c `"$configPath`""
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
 
-Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
-Start-ScheduledTask -TaskName $taskName
+Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
+Start-ScheduledTask -TaskName $TaskName
 
-Write-Host "frpc installed and started as a scheduled task."
+Write-Host "frpc installed and started as scheduled task '$TaskName'."
 Write-Host "This Windows client is reachable through ${ServerAddr}:$remotePort"
 

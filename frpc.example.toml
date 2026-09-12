@@ -1,0 +1,16 @@
+serverAddr = "YOUR_FRP_SERVER"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "YOUR_TOKEN"
+
+log.to = "C:\\Program Files\\frp\\frpc.log"
+log.level = "info"
+log.maxDays = 7
+
+[[proxies]]
+name = "win-a-rdp"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 3389
+remotePort = 63389
