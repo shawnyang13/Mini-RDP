@@ -2,3 +2,10 @@ bindPort = 7000
 
 auth.method = "token"
 auth.token = "YOUR_TOKEN"
+
+# Optional: enable this for the Python UI client list.
+# Keep this port restricted by firewall or listen on 127.0.0.1 with an SSH tunnel.
+webServer.addr = "0.0.0.0"
+webServer.port = 7500
+webServer.user = "admin"
+webServer.password = "admin"

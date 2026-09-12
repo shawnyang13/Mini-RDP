@@ -13,6 +13,12 @@ param(
 
     [string] $TaskName,
 
+    [ValidateRange(1, 65535)]
+    [int] $RemotePort,
+
+    [ValidateRange(1, 65535)]
+    [int] $LocalPort = 3389,
+
     [switch] $SkipDownload
 )
 
@@ -48,10 +54,14 @@ if (-not (Test-Path $frpcPath)) {
 
 if ($ClientName -eq "A") {
     $proxyName = "win-a-rdp"
-    $remotePort = 63389
+    if (-not $RemotePort) {
+        $RemotePort = 63389
+    }
 } else {
     $proxyName = "win-b-rdp"
-    $remotePort = 63390
+    if (-not $RemotePort) {
+        $RemotePort = 63390
+    }
 }
 
 $config = @"
@@ -69,8 +79,8 @@ log.maxDays = 7
 name = "$proxyName"
 type = "tcp"
 localIP = "127.0.0.1"
-localPort = 3389
-remotePort = $remotePort
+localPort = $LocalPort
+remotePort = $RemotePort
 "@
 
 $configPath = Join-Path $installDir "frpc.toml"
@@ -98,5 +108,5 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Pr
 Start-ScheduledTask -TaskName $TaskName
 
 Write-Host "frpc installed and started as scheduled task '$TaskName'."
-Write-Host "This Windows client is reachable through ${ServerAddr}:$remotePort"
+Write-Host "This Windows client is reachable through ${ServerAddr}:$RemotePort"
 

@@ -1,0 +1,52 @@
+{
+  "remote_server": {
+    "ssh_host": "YOUR_FRP_SERVER",
+    "ssh_port": 22,
+    "ssh_user": "root",
+    "public_ip": "YOUR_FRP_SERVER",
+    "service_name": "frps",
+    "frps_config_path": "/etc/frp/frps.toml",
+    "ssh_key": "",
+    "use_sudo": false
+  },
+  "frps_dashboard": {
+    "enabled": false,
+    "url": "http://YOUR_FRP_SERVER:7500",
+    "username": "admin",
+    "password": "admin"
+  },
+  "local_client": {
+    "name": "auto",
+    "server_addr": "YOUR_FRP_SERVER",
+    "server_port": 7000,
+    "token": "YOUR_TOKEN",
+    "local_port": 3389,
+    "auto_allocate_remote_port": true,
+    "remote_port_range": [63380, 63390],
+    "remote_port": null,
+    "frpc_path": "C:\\Program Files\\frp\\frpc.exe",
+    "config_path": ".\\runtime\\frpc-ui.toml",
+    "log_path": ".\\runtime\\frpc-ui.log",
+    "daemon_log_path": ".\\runtime\\frp-daemon.log",
+    "auto_restart": true,
+    "stop_all_frpc_on_disconnect": true
+  },
+  "startup": {
+    "name": "FRP Windows UI Daemon"
+  },
+  "known_clients": [
+    {
+      "name": "win-a-rdp",
+      "hostname": "WINDOWS-A",
+      "remote_port": 63389,
+      "rdp": true
+    },
+    {
+      "name": "win-b-rdp",
+      "hostname": "WINDOWS-B",
+      "remote_port": 63390,
+      "rdp": true
+    }
+  ],
+  "poll_seconds": 5
+}

@@ -1,0 +1,134 @@
+import subprocess
+import unittest
+from unittest.mock import Mock, patch
+
+import frp_ui
+
+
+class CommandTests(unittest.TestCase):
+    def test_incomplete_config_cannot_replace_private_config(self):
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            frp_ui.save_config({"local_client": {"remote_port": 63380}})
+
+    @patch("frp_ui.subprocess.run")
+    def test_none_output_is_treated_as_empty(self, run):
+        run.return_value = Mock(returncode=1, stdout=None, stderr=None)
+
+        self.assertEqual(frp_ui.run_command(["test"]), (1, "", ""))
+
+    @patch("frp_ui.subprocess.run")
+    def test_timeout_is_returned_as_an_error(self, run):
+        run.side_effect = subprocess.TimeoutExpired(["test"], 3)
+
+        code, stdout, stderr = frp_ui.run_command(["test"], timeout=3)
+
+        self.assertEqual(code, 124)
+        self.assertEqual(stdout, "")
+        self.assertIn("timed out", stderr)
+
+
+class DaemonMonitorTests(unittest.TestCase):
+    def manager(self):
+        return frp_ui.FrpcDaemon({}, lambda _: None, persist_allocations=False, run_monitor=False)
+
+    def test_existing_frpc_is_adopted_without_duplicate_launch(self):
+        manager = self.manager()
+        manager.enabled = True
+        manager.process_snapshot = Mock(return_value=[{"ProcessId": 42, "CommandLine": "frpc.exe"}])
+        manager._launch = Mock()
+
+        manager._monitor_once()
+
+        manager._launch.assert_not_called()
+
+    def test_missing_frpc_is_launched(self):
+        manager = self.manager()
+        manager.enabled = True
+        manager.process_snapshot = Mock(return_value=[])
+        manager._launch = Mock(return_value=None)
+
+        manager._monitor_once()
+
+        manager._launch.assert_called_once_with()
+
+    def test_process_snapshot_can_be_reused(self):
+        manager = self.manager()
+        manager.process_snapshot = Mock(side_effect=AssertionError("unexpected process scan"))
+        processes = [{"ProcessId": 42, "CommandLine": "frpc.exe"}]
+
+        self.assertTrue(manager.is_running(processes))
+        manager.process_snapshot.assert_not_called()
+
+    @patch("frp_ui.run_command")
+    def test_process_stop_succeeds_without_elevation(self, run):
+        run.return_value = (0, "stopped", "")
+        manager = self.manager()
+
+        self.assertEqual(manager.terminate_pid(42, allow_elevation=True), "")
+        self.assertEqual(run.call_count, 1)
+
+    @patch("frp_ui.run_command")
+    def test_process_stop_retries_with_elevation(self, run):
+        run.side_effect = [(1, "", "Access is denied"), (0, "", "")]
+        manager = self.manager()
+
+        self.assertEqual(manager.terminate_pid(42, allow_elevation=True), "")
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("Start-Process", run.call_args_list[1].args[0][-1])
+
+    @patch("frp_ui.RemoteServer.used_ports", return_value=set())
+    @patch("frp_ui.validated_local_client")
+    def test_failed_port_pool_is_retried(self, validated, _used_ports):
+        validated.return_value = {
+            "auto_allocate_remote_port": True,
+            "remote_port_range": (63380, 63381),
+        }
+        manager = self.manager()
+        manager.blocked_ports = {63380, 63381}
+
+        port = manager.allocate_remote_port()
+
+        self.assertEqual(port, 63380)
+        self.assertEqual(manager.blocked_ports, set())
+
+    @patch("frp_ui.validated_local_client", return_value={"name": "jupitor-rdp"})
+    @patch("frp_ui.parse_frpc_config")
+    def test_local_identity_keeps_legacy_and_managed_names(self, parse_config, _validated):
+        parse_config.side_effect = [{"name": "win-a-rdp"}, {"name": "jupitor-rdp"}]
+        manager = frp_ui.FrpcDaemon(
+            {"local_client": {"aliases": ["old-name"], "config_path": ".\\runtime\\frpc-ui.toml"}},
+            lambda _: None,
+            persist_allocations=False,
+            run_monitor=False,
+        )
+
+        names, preferred = manager.local_identity()
+
+        self.assertEqual(names, {"old-name", "win-a-rdp", "jupitor-rdp"})
+        self.assertEqual(preferred, "win-a-rdp")
+
+
+class ClientInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.inventory = frp_ui.ClientInventory(
+            {
+                "frps_dashboard": {"enabled": False},
+                "known_clients": [
+                    {"name": "win-a-rdp", "remote_port": 63389},
+                    {"name": "win-b-rdp", "remote_port": 63390},
+                ],
+            }
+        )
+
+    def test_only_online_known_clients_are_returned(self):
+        self.assertEqual(
+            self.inventory.clients({63390}),
+            [{"name": "win-b-rdp", "remote_port": 63390, "status": "online"}],
+        )
+
+    def test_offline_known_clients_are_not_returned(self):
+        self.assertEqual(self.inventory.clients(set()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
