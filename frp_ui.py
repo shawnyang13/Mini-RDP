@@ -15,7 +15,8 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from tkinter import BOTH, END, LEFT, RIGHT, TOP, X, Button, Frame, Label, Listbox, StringVar, TclError, Tk, messagebox
+from tkinter import BOTH, END, LEFT, RIGHT, TOP, X, Y, Button, Frame, Label, Listbox, Scrollbar, StringVar, TclError, Tk, messagebox
+from tkinter import font as tkfont
 
 if os.name == "nt":
     import winreg
@@ -744,6 +745,12 @@ remotePort = {local["remote_port"]}
         with self.lock:
             allocate = self.allocate_on_next_launch or local["remote_port"] is None
             self.allocate_on_next_launch = False
+        if (
+            local["auto_allocate_remote_port"]
+            and local["remote_port"] is not None
+            and int(local["remote_port"]) in self.blocked_ports
+        ):
+            allocate = True
         if allocate:
             try:
                 self.allocate_remote_port()
@@ -880,6 +887,25 @@ class ClientInventory:
 
 
 class FrpUi:
+    COLORS = {
+        "bg": "#edf2f7",
+        "panel": "#ffffff",
+        "panel_alt": "#f8fafc",
+        "line": "#d8e0ea",
+        "text": "#172033",
+        "muted": "#64748b",
+        "accent": "#0f766e",
+        "accent_hover": "#0d5f59",
+        "danger": "#b42318",
+        "danger_hover": "#8f1d14",
+        "secondary": "#334155",
+        "secondary_hover": "#1f2937",
+        "list_bg": "#0f172a",
+        "list_fg": "#dbeafe",
+        "log_bg": "#111827",
+        "log_fg": "#cbd5e1",
+    }
+
     def __init__(self, root, config, smoke_test=False):
         self.root = root
         self.config = config
@@ -901,46 +927,127 @@ class FrpUi:
         self.local_action_lock = threading.Lock()
 
         root.title("FRP Windows Manager")
-        root.geometry("820x570")
+        root.geometry("940x680")
+        root.minsize(820, 600)
+        root.configure(bg=self.COLORS["bg"])
         root.protocol("WM_DELETE_WINDOW", self.close)
 
-        top = Frame(root)
-        top.pack(side=TOP, fill=X, padx=12, pady=10)
-        Label(top, textvariable=self.server_text, anchor="w", justify=LEFT).pack(side=LEFT, fill=X, expand=True)
-        Button(top, text="Refresh", command=self.refresh_async).pack(side=RIGHT, padx=4)
-        Button(top, text="Start frps", command=self.start_frps).pack(side=RIGHT, padx=4)
-        Button(top, text="Stop frps", command=self.stop_frps).pack(side=RIGHT, padx=4)
+        self.font_title = tkfont.Font(family="Segoe UI", size=18, weight="bold")
+        self.font_section = tkfont.Font(family="Segoe UI", size=10, weight="bold")
+        self.font_body = tkfont.Font(family="Segoe UI", size=10)
+        self.font_small = tkfont.Font(family="Segoe UI", size=9)
+        self.font_mono = tkfont.Font(family="Consolas", size=10)
 
-        local = Frame(root)
-        local.pack(side=TOP, fill=X, padx=12, pady=4)
-        Label(local, textvariable=self.local_text, anchor="w").pack(side=LEFT, fill=X, expand=True)
-        Button(local, text="Connect local frpc", command=self.connect_local).pack(side=RIGHT, padx=4)
-        Button(local, text="Disconnect", command=self.disconnect_local).pack(side=RIGHT, padx=4)
+        shell = Frame(root, bg=self.COLORS["bg"])
+        shell.pack(side=TOP, fill=BOTH, expand=True, padx=20, pady=18)
 
-        startup = Frame(root)
-        startup.pack(side=TOP, fill=X, padx=12, pady=4)
-        Label(startup, textvariable=self.startup_text, anchor="w").pack(side=LEFT, fill=X, expand=True)
-        Button(startup, text="Enable startup", command=self.enable_startup).pack(side=RIGHT, padx=4)
-        Button(startup, text="Disable startup", command=self.disable_startup).pack(side=RIGHT, padx=4)
+        header = Frame(shell, bg=self.COLORS["bg"])
+        header.pack(side=TOP, fill=X, pady=(0, 14))
+        Label(
+            header,
+            text="FRP Windows Manager",
+            bg=self.COLORS["bg"],
+            fg=self.COLORS["text"],
+            font=self.font_title,
+        ).pack(side=LEFT, anchor="w")
+        Label(
+            header,
+            text="Dashboard v2",
+            bg=self.COLORS["accent"],
+            fg="#ffffff",
+            font=self.font_small,
+            padx=10,
+            pady=4,
+        ).pack(side=RIGHT, anchor="e")
 
-        token = Frame(root)
-        token.pack(side=TOP, fill=X, padx=12, pady=4)
-        Label(token, textvariable=self.token_text, anchor="w").pack(side=LEFT, fill=X, expand=True)
-        Button(token, text="Generate token", command=self.generate_token).pack(side=RIGHT, padx=4)
-        Button(token, text="Upload token", command=self.upload_token).pack(side=RIGHT, padx=4)
+        actions = Frame(shell, bg=self.COLORS["bg"])
+        actions.pack(side=TOP, fill=X, pady=(0, 12))
+        self._action_button(actions, "Refresh", self.refresh_async, "accent").pack(side=LEFT, padx=(0, 8))
+        self._action_button(actions, "Start frps", self.start_frps, "secondary").pack(side=LEFT, padx=(0, 8))
+        self._action_button(actions, "Stop frps", self.stop_frps, "danger").pack(side=LEFT, padx=(0, 8))
+        self._action_button(actions, "Connect local frpc", self.connect_local, "accent").pack(side=RIGHT, padx=(8, 0))
+        self._action_button(actions, "Disconnect", self.disconnect_local, "secondary").pack(side=RIGHT, padx=(8, 0))
 
-        middle = Frame(root)
-        middle.pack(side=TOP, fill=BOTH, expand=True, padx=12, pady=8)
-        Label(middle, text="Clients").pack(anchor="w")
-        self.client_list = Listbox(middle, height=10)
-        self.client_list.pack(fill=BOTH, expand=True)
-        Button(middle, text="Open selected RDP", command=self.open_rdp).pack(anchor="e", pady=6)
+        status_grid = Frame(shell, bg=self.COLORS["bg"])
+        status_grid.pack(side=TOP, fill=X, pady=(0, 12))
+        status_grid.columnconfigure(0, weight=1, uniform="status")
+        status_grid.columnconfigure(1, weight=1, uniform="status")
 
-        bottom = Frame(root)
-        bottom.pack(side=TOP, fill=BOTH, expand=True, padx=12, pady=(0, 12))
-        Label(bottom, text="Log").pack(anchor="w")
-        self.log_list = Listbox(bottom, height=7)
-        self.log_list.pack(fill=BOTH, expand=True)
+        server = self._card(status_grid, "Remote server")
+        server.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        self._status_label(server, self.server_text).pack(fill=X, padx=14, pady=(0, 14))
+
+        local = self._card(status_grid, "Local tunnel")
+        local.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        self._status_label(local, self.local_text).pack(fill=X, padx=14, pady=(0, 14))
+
+        config_grid = Frame(shell, bg=self.COLORS["bg"])
+        config_grid.pack(side=TOP, fill=X, pady=(0, 12))
+        config_grid.columnconfigure(0, weight=1, uniform="config")
+        config_grid.columnconfigure(1, weight=1, uniform="config")
+
+        startup = self._card(config_grid, "Startup daemon")
+        startup.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        self._status_label(startup, self.startup_text).pack(fill=X, padx=14, pady=(0, 10))
+        startup_actions = Frame(startup, bg=self.COLORS["panel"])
+        startup_actions.pack(fill=X, padx=14, pady=(0, 14))
+        self._action_button(startup_actions, "Enable startup", self.enable_startup, "secondary").pack(side=LEFT, padx=(0, 8))
+        self._action_button(startup_actions, "Disable startup", self.disable_startup, "secondary").pack(side=LEFT)
+
+        token = self._card(config_grid, "Security token")
+        token.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        self._status_label(token, self.token_text).pack(fill=X, padx=14, pady=(0, 10))
+        token_actions = Frame(token, bg=self.COLORS["panel"])
+        token_actions.pack(fill=X, padx=14, pady=(0, 14))
+        self._action_button(token_actions, "Generate token", self.generate_token, "secondary").pack(side=LEFT, padx=(0, 8))
+        self._action_button(token_actions, "Upload token", self.upload_token, "accent").pack(side=LEFT)
+
+        middle = self._card(shell, "Connected clients")
+        middle.pack(side=TOP, fill=BOTH, expand=True, pady=(0, 12))
+        client_body = Frame(middle, bg=self.COLORS["panel"])
+        client_body.pack(fill=BOTH, expand=True, padx=14, pady=(0, 10))
+        self.client_list = Listbox(
+            client_body,
+            height=10,
+            bg=self.COLORS["list_bg"],
+            fg=self.COLORS["list_fg"],
+            selectbackground=self.COLORS["accent"],
+            selectforeground="#ffffff",
+            borderwidth=0,
+            highlightthickness=1,
+            highlightbackground=self.COLORS["line"],
+            highlightcolor=self.COLORS["accent"],
+            activestyle="none",
+            font=self.font_mono,
+        )
+        client_scroll = Scrollbar(client_body, orient="vertical", command=self.client_list.yview)
+        self.client_list.configure(yscrollcommand=client_scroll.set)
+        self.client_list.pack(side=LEFT, fill=BOTH, expand=True)
+        client_scroll.pack(side=RIGHT, fill=Y)
+        self._action_button(middle, "Open selected RDP", self.open_rdp, "accent").pack(anchor="e", padx=14, pady=(0, 14))
+
+        bottom = self._card(shell, "Activity log")
+        bottom.pack(side=TOP, fill=BOTH, expand=True)
+        log_body = Frame(bottom, bg=self.COLORS["panel"])
+        log_body.pack(fill=BOTH, expand=True, padx=14, pady=(0, 14))
+        self.log_list = Listbox(
+            log_body,
+            height=7,
+            bg=self.COLORS["log_bg"],
+            fg=self.COLORS["log_fg"],
+            selectbackground=self.COLORS["secondary"],
+            selectforeground="#ffffff",
+            borderwidth=0,
+            highlightthickness=1,
+            highlightbackground=self.COLORS["line"],
+            highlightcolor=self.COLORS["accent"],
+            activestyle="none",
+            font=self.font_mono,
+        )
+        log_scroll = Scrollbar(log_body, orient="vertical", command=self.log_list.yview)
+        self.log_list.configure(yscrollcommand=log_scroll.set)
+        self.log_list.pack(side=LEFT, fill=BOTH, expand=True)
+        log_scroll.pack(side=RIGHT, fill=Y)
 
         self.daemon = FrpcDaemon(config, self.log, run_monitor=False)
         self.local_proxy_names, self.local_display_name = self.daemon.local_identity()
@@ -950,6 +1057,60 @@ class FrpUi:
         self.schedule_refresh()
         if smoke_test:
             self.root.after(5000, self.smoke_report_and_close)
+
+    def _card(self, parent, title):
+        frame = Frame(
+            parent,
+            bg=self.COLORS["panel"],
+            highlightbackground=self.COLORS["line"],
+            highlightthickness=1,
+            bd=0,
+        )
+        Label(
+            frame,
+            text=title,
+            bg=self.COLORS["panel"],
+            fg=self.COLORS["muted"],
+            font=self.font_section,
+            anchor="w",
+        ).pack(fill=X, padx=14, pady=(12, 8))
+        return frame
+
+    def _status_label(self, parent, variable):
+        return Label(
+            parent,
+            textvariable=variable,
+            bg=self.COLORS["panel_alt"],
+            fg=self.COLORS["text"],
+            font=self.font_body,
+            anchor="w",
+            justify=LEFT,
+            padx=12,
+            pady=10,
+            wraplength=390,
+        )
+
+    def _action_button(self, parent, text, command, variant):
+        bg = self.COLORS.get(variant, self.COLORS["secondary"])
+        hover = self.COLORS.get(f"{variant}_hover", bg)
+        button = Button(
+            parent,
+            text=text,
+            command=command,
+            bg=bg,
+            fg="#ffffff",
+            activebackground=hover,
+            activeforeground="#ffffff",
+            relief="flat",
+            borderwidth=0,
+            cursor="hand2",
+            font=self.font_small,
+            padx=12,
+            pady=7,
+        )
+        button.bind("<Enter>", lambda _event: button.configure(bg=hover))
+        button.bind("<Leave>", lambda _event: button.configure(bg=bg))
+        return button
 
     def close(self):
         self.closed = True

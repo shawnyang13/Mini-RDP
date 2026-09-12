@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
@@ -90,6 +91,41 @@ class DaemonMonitorTests(unittest.TestCase):
 
         self.assertEqual(port, 63380)
         self.assertEqual(manager.blocked_ports, set())
+
+    @patch("frp_ui.load_config")
+    @patch("frp_ui.subprocess.Popen")
+    @patch("frp_ui.RemoteServer.used_ports", return_value=set())
+    def test_blocked_persisted_port_forces_reallocation(self, _used_ports, popen, load_config):
+        config = {
+            "local_client": {
+                "name": "jupitor-rdp",
+                "server_addr": "127.0.0.1",
+                "server_port": 7000,
+                "token": "token",
+                "local_port": 3389,
+                "auto_allocate_remote_port": True,
+                "remote_port_range": [63380, 63381],
+                "remote_port": 63380,
+                "frpc_path": sys.executable,
+                "config_path": ".\\runtime\\frpc-ui.toml",
+                "log_path": ".\\runtime\\frpc-ui.log",
+            }
+        }
+        load_config.return_value = config
+        process = Mock(pid=42)
+        process.poll.return_value = None
+        popen.return_value = process
+        manager = frp_ui.FrpcDaemon(config, lambda _: None, persist_allocations=False, run_monitor=False)
+        manager.run_monitor = True
+        manager.blocked_ports = {63380}
+        manager.write_config = Mock(return_value="frpc-ui.toml")
+        manager.managed_pids = Mock(return_value=[])
+        manager.is_remote_port_active = Mock(return_value=True)
+
+        launched = manager._launch()
+
+        self.assertIs(launched, process)
+        self.assertEqual(config["local_client"]["remote_port"], 63381)
 
     @patch("frp_ui.validated_local_client", return_value={"name": "jupitor-rdp"})
     @patch("frp_ui.parse_frpc_config")
