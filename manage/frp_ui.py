@@ -488,6 +488,7 @@ class StartupManager:
             "if ($null -eq $task) { exit 3 }; "
             "[pscustomobject]@{ "
             "state = [string]$task.State; "
+            "enabled = [bool]$task.Settings.Enabled; "
             "restart_count = [int]$task.Settings.RestartCount; "
             "restart_interval = [string]$task.Settings.RestartInterval "
             "} | ConvertTo-Json -Compress"
@@ -528,7 +529,7 @@ class StartupManager:
                 continue
             if info is None:
                 continue
-            enabled = str(info.get("state", "")).lower() != "disabled"
+            enabled = bool(info.get("enabled", str(info.get("state", "")).lower() != "disabled"))
             restart_enabled = int(info.get("restart_count") or 0) > 0 and bool(info.get("restart_interval"))
             status = "enabled" if enabled else "disabled"
             if name != self.task_name():
@@ -578,24 +579,6 @@ class StartupManager:
             errors.append(str(exc))
         return errors
 
-    def _stop_existing_daemons(self):
-        errors = []
-        seen = set()
-
-        def stop_processes(processes):
-            for process in processes:
-                pid = int(process.get("ProcessId") or 0)
-                if not pid or pid == os.getpid() or pid in seen:
-                    continue
-                seen.add(pid)
-                code, stdout, stderr = run_command(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=10)
-                if code:
-                    errors.append(stderr or stdout or f"Unable to stop frpc daemon PID {pid}.")
-
-        stop_processes(frp_supervisor_processes())
-        stop_processes(frp_daemon_processes())
-        return errors
-
     def start_task(self):
         if not self.is_supported():
             return 1, "", "frpc daemon startup is only supported on Windows."
@@ -616,7 +599,7 @@ class StartupManager:
         if legacy_names:
             remove_legacy = (
                 f"@({legacy_names}) | ForEach-Object {{ "
-                "Unregister-ScheduledTask -TaskName $_ -Confirm:$false -ErrorAction SilentlyContinue }; "
+                "Disable-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue | Out-Null }; "
             )
         script = (
             "$ErrorActionPreference = 'Stop'; "
@@ -636,13 +619,14 @@ class StartupManager:
         if code:
             return code, stdout, stderr or "Unable to register the frpc daemon scheduled task."
 
-        stop_errors = self._stop_existing_daemons()
-        code, stdout, stderr = self.start_task()
-        if code:
-            return code, stdout, stderr or "The task was registered but the frpc daemon could not be started."
+        warnings = []
+        if not frp_supervisor_processes():
+            code, stdout, stderr = self.start_task()
+            if code:
+                warnings.append(stderr or stdout or "The task was registered but its supervisor could not be started now.")
 
         registry_errors = self._delete_registry_entries()
-        warnings = stop_errors + registry_errors
+        warnings.extend(registry_errors)
         message = "frpc daemon enabled at sign-in with automatic restart after failure."
         if warnings:
             message += " Warning: " + "; ".join(warnings)
@@ -656,7 +640,7 @@ class StartupManager:
             "$ErrorActionPreference = 'Stop'; "
             f"@({names}) | ForEach-Object {{ "
             "$task = Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue; "
-            "if ($null -ne $task) { Unregister-ScheduledTask -TaskName $_ -Confirm:$false } "
+            "if ($null -ne $task) { Disable-ScheduledTask -TaskName $_ | Out-Null } "
             "}"
         )
         code, stdout, stderr = self._powershell(script, timeout=20)

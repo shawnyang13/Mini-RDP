@@ -311,6 +311,7 @@ Settings 中的 “Enable at sign-in” 注册的是后台 supervisor，不是 M
 该计划任务在当前用户登录 Windows 时启动；supervisor 会在 daemon 异常退出后 5 秒重新拉起，
 任务自身异常退出时 Windows 也会在一分钟后重启任务。daemon 运行期间会生成
 `runtime/frpc-ui.toml`，并统一启动和监控其中配置的 RDP、SSH 等全部代理。
+启用或禁用登录启动只修改计划任务状态，不会中断当前的 `frpc` 连接。
 
 frpc 连接时会向 frps 上报 Windows 主机名，本项目生成的配置还会写入主机名注解作为兼容信息。
 Manager 从 `127.0.0.1:5000` 的 frps API 按 `clientID` 关联代理与客户端，因此

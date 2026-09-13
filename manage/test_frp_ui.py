@@ -79,7 +79,7 @@ class StartupManagerTests(unittest.TestCase):
     def test_scheduled_task_reports_failure_restart(self):
         manager = self.manager()
         manager._task_info = Mock(
-            return_value={"state": "Running", "restart_count": 999, "restart_interval": "PT1M"}
+            return_value={"state": "Running", "enabled": True, "restart_count": 999, "restart_interval": "PT1M"}
         )
         manager._registry_entry = Mock(return_value="")
 
@@ -91,6 +91,18 @@ class StartupManagerTests(unittest.TestCase):
                 "entry": "FRP Windows frpc Daemon",
             },
         )
+
+    def test_running_task_can_have_sign_in_startup_disabled(self):
+        manager = self.manager()
+        manager._task_info = Mock(
+            return_value={"state": "Running", "enabled": False, "restart_count": 999, "restart_interval": "PT1M"}
+        )
+        manager._registry_entry = Mock(return_value="")
+
+        details = manager.details()
+
+        self.assertEqual(details["status"], "disabled")
+        self.assertEqual(details["restart"], "enabled")
 
     def test_legacy_run_entry_has_no_failure_restart(self):
         manager = self.manager()
@@ -109,10 +121,10 @@ class StartupManagerTests(unittest.TestCase):
     def test_enable_registers_and_starts_resilient_task(self):
         manager = self.manager()
         manager._powershell = Mock(side_effect=[(0, "", ""), (0, "", "")])
-        manager._stop_existing_daemons = Mock(return_value=[])
         manager._delete_registry_entries = Mock(return_value=[])
 
-        code, stdout, stderr = manager.enable()
+        with patch("frp_ui.frp_supervisor_processes", return_value=[]):
+            code, stdout, stderr = manager.enable()
 
         self.assertEqual(code, 0)
         self.assertIn("automatic restart", stdout)
@@ -125,6 +137,32 @@ class StartupManagerTests(unittest.TestCase):
         self.assertIn("--supervisor", registration_script)
         self.assertIn("Start-ScheduledTask", manager._powershell.call_args_list[1].args[0])
         manager._delete_registry_entries.assert_called_once_with()
+
+    def test_enable_does_not_restart_running_supervisor(self):
+        manager = self.manager()
+        manager._powershell = Mock(return_value=(0, "", ""))
+        manager._delete_registry_entries = Mock(return_value=[])
+
+        with (
+            patch("frp_ui.frp_supervisor_processes", return_value=[{"ProcessId": 51}]),
+            patch("frp_ui.frp_daemon_processes", side_effect=AssertionError("daemon must not be stopped")),
+        ):
+            code, _, _ = manager.enable()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(manager._powershell.call_count, 1)
+
+    def test_disable_only_disables_task(self):
+        manager = self.manager()
+        manager._powershell = Mock(return_value=(0, "", ""))
+        manager._delete_registry_entries = Mock(return_value=[])
+
+        code, _, _ = manager.disable()
+
+        self.assertEqual(code, 0)
+        script = manager._powershell.call_args.args[0]
+        self.assertIn("Disable-ScheduledTask", script)
+        self.assertNotIn("Unregister-ScheduledTask", script)
 
 
 class DaemonMonitorTests(unittest.TestCase):
