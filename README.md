@@ -78,7 +78,8 @@ sudo bash install-frps-linux.sh --allow-ports 63380-63390
 sudo bash install-frps-linux.sh --token 'YOUR_TOKEN' --allow-ports 63380-63390
 ```
 
-可选 Dashboard 默认关闭。需要时建议仅监听回环地址，并通过 SSH 隧道访问：
+安装器默认在服务端回环地址 `127.0.0.1:5000` 启用 Dashboard API，供 Python Manager
+通过 SSH 查询在线客户端及其真实主机名；无需、也不应在云安全组中放行 `5000`。需要认证时可设置密码：
 
 ```bash
 sudo bash install-frps-linux.sh \
@@ -264,7 +265,8 @@ Get-Content .\deploy\frp-version.txt
   校验文件；不要使用来源不明的镜像二进制。
 - **防病毒误报**：部分安全软件可能隔离反向代理程序。只对白名单中的官方校验通过
   文件放行。
-- **Dashboard**：不要把弱密码 Dashboard 直接暴露到公网。默认脚本不启用它。
+- **Dashboard**：默认只监听 `127.0.0.1:5000`，由 Manager 通过 SSH 访问。不要在云安全组或
+  Linux 防火墙中向公网开放 `5000`。
 - **管理方式冲突**：计划任务和 Python UI 守护程序只能选择一种，否则可能启动两个
   `frpc.exe` 进程。
 
@@ -304,6 +306,12 @@ python -m pip install -r .\manage\requirements.txt
 若由 UI 守护程序管理 `frpc`，先删除 `FRP Client A/B` 计划任务，但不要删除
 `C:\Program Files\frp`。UI 配置中的 `local_client.frpc_path` 应指向
 `C:\Program Files\frp\frpc.exe`。
+
+frpc 连接时会向 frps 上报 Windows 主机名，本项目生成的配置还会写入主机名注解作为兼容信息。
+Manager 从 `127.0.0.1:5000` 的 frps API 按 `clientID` 关联代理与客户端，因此
+“Connected clients”不再依赖 `WINDOWS-A/WINDOWS-B` 之类的静态占位。Manager 还会通过
+Windows WTS API 显示本机当前是否存在活动 RDP 会话，以及控制端计算机名、可识别的客户端
+地址和登录用户。
 
 运行检查和回归测试：
 

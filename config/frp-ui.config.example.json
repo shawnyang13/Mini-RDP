@@ -10,10 +10,11 @@
     "use_sudo": false
   },
   "frps_dashboard": {
-    "enabled": false,
-    "url": "http://YOUR_FRP_SERVER:7500",
-    "username": "admin",
-    "password": "admin"
+    "enabled": true,
+    "access": "ssh",
+    "url": "http://127.0.0.1:5000",
+    "username": "",
+    "password": ""
   },
   "local_client": {
     "name": "auto",
@@ -34,19 +35,6 @@
   "startup": {
     "name": "FRP Windows UI Daemon"
   },
-  "known_clients": [
-    {
-      "name": "win-a-rdp",
-      "hostname": "WINDOWS-A",
-      "remote_port": 63389,
-      "rdp": true
-    },
-    {
-      "name": "win-b-rdp",
-      "hostname": "WINDOWS-B",
-      "remote_port": 63390,
-      "rdp": true
-    }
-  ],
+  "known_clients": [],
   "poll_seconds": 5
 }

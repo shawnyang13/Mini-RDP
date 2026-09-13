@@ -8,7 +8,7 @@ TOKEN=""
 BIND_PORT=7000
 ALLOW_PORTS=""
 DASHBOARD_ADDR="127.0.0.1"
-DASHBOARD_PORT=7500
+DASHBOARD_PORT=5000
 DASHBOARD_USER="admin"
 DASHBOARD_PASSWORD=""
 UPDATE_ONLY=false
@@ -28,9 +28,9 @@ Options:
   --version VERSION             Defaults to frp-version.txt
   --bind-port PORT              Default: 7000
   --allow-ports START-END       Required on first install; must match cloud rules
-  --dashboard-password VALUE    Enables the dashboard when provided
+  --dashboard-password VALUE    Optional password for the loopback dashboard
   --dashboard-addr ADDRESS      Default: 127.0.0.1
-  --dashboard-port PORT         Default: 7500
+  --dashboard-port PORT         Default: 5000
   --dashboard-user USER         Default: admin
   --update-only                 Replace frps without changing its config
   -h, --help                    Show this help
@@ -184,12 +184,13 @@ allowPorts = [
 
 log.to = "console"
 log.level = "info"
+
+webServer.addr = "$ESCAPED_DASHBOARD_ADDR"
+webServer.port = $DASHBOARD_PORT
 EOF
   if [[ -n "$DASHBOARD_PASSWORD" ]]; then
     cat >> "$TEMP_DIR/frps.toml" <<EOF
 
-webServer.addr = "$ESCAPED_DASHBOARD_ADDR"
-webServer.port = $DASHBOARD_PORT
 webServer.user = "$ESCAPED_DASHBOARD_USER"
 webServer.password = "$ESCAPED_DASHBOARD_PASSWORD"
 EOF

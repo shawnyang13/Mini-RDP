@@ -232,6 +232,7 @@ if (-not $RemotePort) {
 $escapedServerAddr = ConvertTo-TomlString $ServerAddr
 $escapedToken = ConvertTo-TomlString $Token
 $escapedProxyName = ConvertTo-TomlString $proxyName
+$escapedHostname = ConvertTo-TomlString ([Environment]::MachineName)
 
 $config = @"
 serverAddr = "$escapedServerAddr"
@@ -250,6 +251,10 @@ type = "tcp"
 localIP = "127.0.0.1"
 localPort = $LocalPort
 remotePort = $RemotePort
+
+[proxies.annotations]
+hostname = "$escapedHostname"
+client_id = "$escapedProxyName"
 "@
 
 $configPath = Join-Path $installDir "frpc.toml"

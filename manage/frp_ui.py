@@ -13,9 +13,10 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
-from tkinter import BOTH, END, LEFT, RIGHT, TOP, X, Y, Button, Frame, Label, Listbox, Scrollbar, StringVar, TclError, Tk, messagebox
+from tkinter import BOTH, END, LEFT, RIGHT, TOP, X, Y, Button, Frame, Label, Listbox, Scrollbar, StringVar, TclError, Tk, Toplevel, messagebox
 from tkinter import font as tkfont
 
 if os.name == "nt":
@@ -27,7 +28,33 @@ PROJECT_DIR = APP_DIR.parent
 CONFIG_PATH = PROJECT_DIR / "config" / "frp-ui.config.json"
 LEGACY_CONFIG_PATH = PROJECT_DIR / "frp-ui.config.json"
 EXAMPLE_CONFIG_PATH = PROJECT_DIR / "config" / "frp-ui.config.example.json"
+VERSION_FILE = PROJECT_DIR / "deploy" / "frp-version.txt"
 CONFIG_LOCK = threading.Lock()
+
+
+def normalize_version(value):
+    match = re.search(r"(?<!\d)(\d+\.\d+\.\d+)(?!\d)", str(value or ""))
+    return match.group(1) if match else ""
+
+
+def version_tuple(value):
+    version = normalize_version(value)
+    return tuple(int(part) for part in version.split(".")) if version else ()
+
+
+def update_summary(frps_version, frpc_version, pinned_version, latest_version):
+    installed = {"frps": frps_version, "frpc": frpc_version}
+    target = latest_version or pinned_version
+    target_tuple = version_tuple(target)
+    pinned = f"pinned v{pinned_version}" if pinned_version else "no pinned version"
+    outdated = [name for name, value in installed.items() if value and target_tuple and version_tuple(value) < target_tuple]
+    if outdated:
+        return f"Update available for {', '.join(outdated)}: v{target}    {pinned}"
+    if frps_version and frpc_version and frps_version != frpc_version:
+        return f"Version mismatch: frps v{frps_version}, frpc v{frpc_version}    {pinned}"
+    if latest_version:
+        return f"Up to date: latest v{latest_version}    {pinned}"
+    return f"Latest release unavailable    {pinned}"
 
 
 def active_config_path():
@@ -111,6 +138,120 @@ def windows_processes_by_name(name):
     if isinstance(data, dict):
         data = [data]
     return data
+
+
+def active_rdp_sessions():
+    if os.name != "nt":
+        return []
+
+    class WtsSessionInfo(ctypes.Structure):
+        _fields_ = [
+            ("session_id", ctypes.c_ulong),
+            ("station_name", ctypes.c_wchar_p),
+            ("state", ctypes.c_int),
+        ]
+
+    class WtsClientAddress(ctypes.Structure):
+        _fields_ = [
+            ("family", ctypes.c_ulong),
+            ("address", ctypes.c_ubyte * 20),
+        ]
+
+    api = ctypes.WinDLL("wtsapi32", use_last_error=True)
+    api.WTSEnumerateSessionsW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.POINTER(WtsSessionInfo)),
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    api.WTSEnumerateSessionsW.restype = ctypes.c_int
+    api.WTSQuerySessionInformationW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    api.WTSQuerySessionInformationW.restype = ctypes.c_int
+    api.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+
+    def query_text(session_id, info_class):
+        buffer = ctypes.c_void_p()
+        size = ctypes.c_ulong()
+        if not api.WTSQuerySessionInformationW(None, session_id, info_class, ctypes.byref(buffer), ctypes.byref(size)):
+            return ""
+        try:
+            return ctypes.wstring_at(buffer.value) if buffer.value else ""
+        finally:
+            api.WTSFreeMemory(buffer)
+
+    def query_protocol(session_id):
+        buffer = ctypes.c_void_p()
+        size = ctypes.c_ulong()
+        if not api.WTSQuerySessionInformationW(None, session_id, 16, ctypes.byref(buffer), ctypes.byref(size)):
+            return None
+        try:
+            return ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ushort)).contents.value
+        finally:
+            api.WTSFreeMemory(buffer)
+
+    def query_address(session_id):
+        buffer = ctypes.c_void_p()
+        size = ctypes.c_ulong()
+        if not api.WTSQuerySessionInformationW(None, session_id, 14, ctypes.byref(buffer), ctypes.byref(size)):
+            return ""
+        try:
+            value = ctypes.cast(buffer, ctypes.POINTER(WtsClientAddress)).contents
+            if value.family == socket.AF_INET:
+                return socket.inet_ntop(socket.AF_INET, bytes(value.address[2:6]))
+            if value.family == socket.AF_INET6:
+                return socket.inet_ntop(socket.AF_INET6, bytes(value.address[:16]))
+            return ""
+        finally:
+            api.WTSFreeMemory(buffer)
+
+    sessions = ctypes.POINTER(WtsSessionInfo)()
+    count = ctypes.c_ulong()
+    if not api.WTSEnumerateSessionsW(None, 0, 1, ctypes.byref(sessions), ctypes.byref(count)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    result = []
+    try:
+        for index in range(count.value):
+            item = sessions[index]
+            station = item.station_name or ""
+            if item.state != 0:
+                continue
+            protocol = query_protocol(item.session_id)
+            if protocol != 2 and not station.lower().startswith("rdp-tcp"):
+                continue
+            username = query_text(item.session_id, 5)
+            domain = query_text(item.session_id, 7)
+            result.append(
+                {
+                    "session_id": int(item.session_id),
+                    "client_name": query_text(item.session_id, 10),
+                    "client_address": query_address(item.session_id),
+                    "username": f"{domain}\\{username}" if domain and username else username,
+                }
+            )
+    finally:
+        api.WTSFreeMemory(sessions)
+    return result
+
+
+def format_rdp_session_status(sessions):
+    if not sessions:
+        return "Not currently controlled through RDP"
+    labels = []
+    for session in sessions:
+        client = session.get("client_name") or session.get("client_address") or "unknown client"
+        address = session.get("client_address")
+        if address and address not in {client, "127.0.0.1", "::1"}:
+            client = f"{client} ({address})"
+        username = session.get("username")
+        labels.append(f"{client} -> {username}" if username else client)
+    return "RDP active: " + "; ".join(labels)
 
 
 def frp_daemon_processes():
@@ -383,6 +524,11 @@ class RemoteServer:
     def stop_service(self):
         return self.ssh(self.service_command("stop"), timeout=15)
 
+    def frps_version(self):
+        command = "if command -v frps >/dev/null 2>&1; then frps --version; else /usr/local/bin/frps --version; fi"
+        code, stdout, stderr = self.ssh(command)
+        return normalize_version(stdout), stderr if code else ""
+
     def frps_config_path(self):
         return self.config.get("remote_server", {}).get("frps_config_path", "/etc/frp/frps.toml")
 
@@ -618,6 +764,10 @@ type = "tcp"
 localIP = "127.0.0.1"
 localPort = {local["local_port"]}
 remotePort = {local["remote_port"]}
+
+[proxies.annotations]
+hostname = "{socket.gethostname()}"
+client_id = "{local["name"]}"
 '''
         config_path.write_text(content, encoding="ascii")
         return config_path
@@ -844,12 +994,30 @@ remotePort = {local["remote_port"]}
 class ClientInventory:
     def __init__(self, config):
         self.config = config
+        self.remote = RemoteServer(config)
 
     def dashboard_request(self, path):
         dashboard = self.config.get("frps_dashboard", {})
         base_url = dashboard.get("url", "").rstrip("/")
         if not base_url:
             return None
+        if str(dashboard.get("access", "direct")).lower() == "ssh":
+            parsed = urllib.parse.urlsplit(base_url)
+            if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+                raise ValueError("SSH dashboard URL must use a loopback address")
+            headers = []
+            username = dashboard.get("username")
+            password = dashboard.get("password")
+            if username or password:
+                raw = f"{username}:{password}".encode("utf-8")
+                auth = "Basic " + base64.b64encode(raw).decode("ascii")
+                headers = ["-H", f"Authorization: {auth}"]
+            command_parts = ["curl", "--fail", "--silent", "--show-error", *headers, base_url + path]
+            command = " ".join(shlex.quote(part) for part in command_parts)
+            code, stdout, stderr = self.remote.ssh(command, timeout=10)
+            if code:
+                raise urllib.error.URLError(stderr or "dashboard request over SSH failed")
+            return json.loads(stdout)
         request = urllib.request.Request(base_url + path)
         username = dashboard.get("username")
         password = dashboard.get("password")
@@ -864,19 +1032,44 @@ class ClientInventory:
         if not dashboard.get("enabled"):
             return []
 
+        client_details = {}
+        try:
+            payload = self.dashboard_request("/api/clients")
+            records = payload.get("clients", []) if isinstance(payload, dict) else payload
+            for record in records if isinstance(records, list) else []:
+                client_id = record.get("clientID") or record.get("runID") or record.get("key")
+                if client_id:
+                    client_details[str(client_id)] = record
+        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
+            pass
+
         clients = []
         for endpoint in ("/api/proxy/tcp", "/api/proxies/tcp"):
             try:
                 payload = self.dashboard_request(endpoint)
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
                 continue
             proxies = payload.get("proxies", payload if isinstance(payload, list) else [])
             for item in proxies:
-                name = item.get("name") or item.get("proxy_name") or item.get("conf", {}).get("name")
-                remote_port = item.get("remote_port") or item.get("conf", {}).get("remotePort")
+                conf = item.get("conf") if isinstance(item.get("conf"), dict) else {}
+                annotations = item.get("annotations") if isinstance(item.get("annotations"), dict) else {}
+                if not annotations and isinstance(conf.get("annotations"), dict):
+                    annotations = conf["annotations"]
+                name = item.get("name") or item.get("proxy_name") or conf.get("name")
+                remote_port = item.get("remote_port") or conf.get("remotePort")
                 status = item.get("status") or item.get("phase") or "online"
                 if name:
-                    clients.append({"name": name, "remote_port": remote_port, "status": status, "rdp": True})
+                    client = {"name": name, "remote_port": remote_port, "status": status, "rdp": True}
+                    client_id = item.get("clientID") or annotations.get("client_id") or annotations.get("clientID")
+                    detail = client_details.get(str(client_id), {})
+                    hostname = annotations.get("hostname") or annotations.get("host") or detail.get("hostname")
+                    if hostname:
+                        client["hostname"] = hostname
+                    if client_id:
+                        client["client_id"] = client_id
+                    if detail.get("clientIP"):
+                        client["client_ip"] = detail["clientIP"]
+                    clients.append(client)
             if clients:
                 break
         return clients
@@ -930,9 +1123,15 @@ class FrpUi:
         self.server_text = StringVar(value="Server: loading...")
         self.local_text = StringVar(value="Local frpc: stopped")
         self.startup_text = StringVar(value="Startup: checking...")
+        self.rdp_session_text = StringVar(value="RDP session: checking...")
         self.token_text = StringVar(value=self.mask_token())
+        self.frps_version_text = StringVar(value="frps: checking...")
+        self.frpc_version_text = StringVar(value="frpc: checking...")
+        self.update_text = StringVar(value="Update information: checking...")
         self.local_tunnel_active = False
         self.local_status_refreshing = False
+        self.version_refreshing = False
+        self.settings_window = None
         self.tick_count = 0
         self.closed = False
         self.ui_queue = queue.Queue()
@@ -963,6 +1162,7 @@ class FrpUi:
             fg=self.COLORS["text"],
             font=self.font_title,
         ).pack(side=LEFT, anchor="w")
+        self._action_button(header, "Settings", self.open_settings, "secondary").pack(side=RIGHT, anchor="e")
         Label(
             header,
             text="Dashboard v2",
@@ -971,7 +1171,7 @@ class FrpUi:
             font=self.font_small,
             padx=10,
             pady=4,
-        ).pack(side=RIGHT, anchor="e")
+        ).pack(side=RIGHT, anchor="e", padx=(0, 8))
 
         actions = Frame(shell, bg=self.COLORS["bg"])
         actions.pack(side=TOP, fill=X, pady=(0, 12))
@@ -994,26 +1194,9 @@ class FrpUi:
         local.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         self._status_label(local, self.local_text).pack(fill=X, padx=14, pady=(0, 14))
 
-        config_grid = Frame(shell, bg=self.COLORS["bg"])
-        config_grid.pack(side=TOP, fill=X, pady=(0, 12))
-        config_grid.columnconfigure(0, weight=1, uniform="config")
-        config_grid.columnconfigure(1, weight=1, uniform="config")
-
-        startup = self._card(config_grid, "Startup daemon")
-        startup.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        self._status_label(startup, self.startup_text).pack(fill=X, padx=14, pady=(0, 10))
-        startup_actions = Frame(startup, bg=self.COLORS["panel"])
-        startup_actions.pack(fill=X, padx=14, pady=(0, 14))
-        self._action_button(startup_actions, "Enable startup", self.enable_startup, "secondary").pack(side=LEFT, padx=(0, 8))
-        self._action_button(startup_actions, "Disable startup", self.disable_startup, "secondary").pack(side=LEFT)
-
-        token = self._card(config_grid, "Security token")
-        token.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-        self._status_label(token, self.token_text).pack(fill=X, padx=14, pady=(0, 10))
-        token_actions = Frame(token, bg=self.COLORS["panel"])
-        token_actions.pack(fill=X, padx=14, pady=(0, 14))
-        self._action_button(token_actions, "Generate token", self.generate_token, "secondary").pack(side=LEFT, padx=(0, 8))
-        self._action_button(token_actions, "Upload token", self.upload_token, "accent").pack(side=LEFT)
+        rdp_session = self._card(status_grid, "Inbound RDP session")
+        rdp_session.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(12, 0))
+        self._status_label(rdp_session, self.rdp_session_text).pack(fill=X, padx=14, pady=(0, 14))
 
         middle = self._card(shell, "Connected clients")
         middle.pack(side=TOP, fill=BOTH, expand=True, pady=(0, 12))
@@ -1069,7 +1252,132 @@ class FrpUi:
         self.tick()
         self.schedule_refresh()
         if smoke_test:
-            self.root.after(5000, self.smoke_report_and_close)
+            self.root.after(100, self.open_settings)
+            self.root.after(7000, self.smoke_report_and_close)
+
+    def open_settings(self):
+        if self.settings_window is not None and self.settings_window.winfo_exists():
+            self.settings_window.deiconify()
+            self.settings_window.lift()
+            self.settings_window.focus_force()
+            return
+
+        window = Toplevel(self.root)
+        self.settings_window = window
+        window.title("FRP Manager Settings")
+        window.geometry("580x650")
+        window.resizable(False, False)
+        window.configure(bg=self.COLORS["bg"])
+        window.transient(self.root)
+        window.protocol("WM_DELETE_WINDOW", self.close_settings)
+        window.bind("<Escape>", lambda _event: self.close_settings())
+
+        shell = Frame(window, bg=self.COLORS["bg"])
+        shell.pack(fill=BOTH, expand=True, padx=18, pady=16)
+
+        heading = Frame(shell, bg=self.COLORS["bg"])
+        heading.pack(fill=X, pady=(0, 12))
+        Label(
+            heading,
+            text="Settings",
+            bg=self.COLORS["bg"],
+            fg=self.COLORS["text"],
+            font=self.font_title,
+        ).pack(side=LEFT)
+        self._action_button(heading, "Close", self.close_settings, "secondary").pack(side=RIGHT)
+
+        versions = self._card(shell, "Versions and updates")
+        versions.pack(fill=X, pady=(0, 12))
+        self._status_label(versions, self.frps_version_text).pack(fill=X, padx=14, pady=(0, 6))
+        self._status_label(versions, self.frpc_version_text).pack(fill=X, padx=14, pady=(0, 6))
+        self._status_label(versions, self.update_text).pack(fill=X, padx=14, pady=(0, 10))
+        version_actions = Frame(versions, bg=self.COLORS["panel"])
+        version_actions.pack(fill=X, padx=14, pady=(0, 14))
+        self._action_button(version_actions, "Check updates", self.refresh_versions_async, "accent").pack(side=LEFT)
+
+        startup = self._card(shell, "Startup daemon")
+        startup.pack(fill=X, pady=(0, 12))
+        self._status_label(startup, self.startup_text).pack(fill=X, padx=14, pady=(0, 10))
+        startup_actions = Frame(startup, bg=self.COLORS["panel"])
+        startup_actions.pack(fill=X, padx=14, pady=(0, 14))
+        self._action_button(startup_actions, "Enable startup", self.enable_startup, "secondary").pack(side=LEFT, padx=(0, 8))
+        self._action_button(startup_actions, "Disable startup", self.disable_startup, "secondary").pack(side=LEFT)
+
+        token = self._card(shell, "Security token")
+        token.pack(fill=X)
+        self._status_label(token, self.token_text).pack(fill=X, padx=14, pady=(0, 10))
+        token_actions = Frame(token, bg=self.COLORS["panel"])
+        token_actions.pack(fill=X, padx=14, pady=(0, 14))
+        self._action_button(token_actions, "Generate token", self.generate_token, "secondary").pack(side=LEFT, padx=(0, 8))
+        self._action_button(token_actions, "Upload token", self.upload_token, "accent").pack(side=LEFT)
+
+        window.grab_set()
+        self.update_startup_text_async()
+        self.refresh_versions_async()
+
+    def close_settings(self):
+        window = self.settings_window
+        self.settings_window = None
+        if window is not None and window.winfo_exists():
+            try:
+                window.grab_release()
+            except TclError:
+                pass
+            window.destroy()
+
+    def refresh_versions_async(self):
+        if self.version_refreshing:
+            return
+        self.version_refreshing = True
+        self.frps_version_text.set("frps: checking...")
+        self.frpc_version_text.set("frpc: checking...")
+        self.update_text.set("Update information: checking...")
+        threading.Thread(target=self._refresh_versions, daemon=True).start()
+
+    def _refresh_versions(self):
+        pinned_version = ""
+        frps_version = ""
+        frpc_version = ""
+        latest_version = ""
+        errors = []
+        try:
+            pinned_version = normalize_version(VERSION_FILE.read_text(encoding="ascii"))
+        except OSError as exc:
+            errors.append(f"version file: {exc}")
+
+        frps_version, frps_error = self.remote.frps_version()
+        if frps_error:
+            errors.append(f"frps: {frps_error}")
+
+        try:
+            frpc_path = resolve_path(validated_local_client(self.config)["frpc_path"])
+            code, stdout, stderr = run_command([str(frpc_path), "--version"])
+            if code:
+                errors.append(f"frpc: {stderr or stdout or 'version check failed'}")
+            else:
+                frpc_version = normalize_version(stdout)
+        except (OSError, TypeError, ValueError) as exc:
+            errors.append(f"frpc: {exc}")
+
+        try:
+            request = urllib.request.Request(
+                "https://api.github.com/repos/fatedier/frp/releases/latest",
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "frp-windows-manager"},
+            )
+            with urllib.request.urlopen(request, timeout=8) as response:
+                latest_version = normalize_version(json.loads(response.read().decode("utf-8")).get("tag_name"))
+        except (OSError, ValueError, json.JSONDecodeError, urllib.error.URLError) as exc:
+            errors.append(f"latest release: {exc}")
+
+        frps_text = f"frps: installed v{frps_version}" if frps_version else "frps: version unavailable"
+        frpc_text = f"frpc: installed v{frpc_version}" if frpc_version else "frpc: version unavailable"
+        summary = update_summary(frps_version, frpc_version, pinned_version, latest_version)
+        self.post_ui(lambda: self.frps_version_text.set(frps_text))
+        self.post_ui(lambda: self.frpc_version_text.set(frpc_text))
+        self.post_ui(lambda: self.update_text.set(summary))
+        if errors:
+            self.log("Version check: " + "; ".join(errors))
+        self.version_refreshing = False
 
     def _card(self, parent, title):
         frame = Frame(
@@ -1127,12 +1435,18 @@ class FrpUi:
 
     def close(self):
         self.closed = True
+        if self.settings_window is not None:
+            self.close_settings()
         self.root.destroy()
 
     def smoke_report_and_close(self):
         print(f"SMOKE_SERVER={self.server_text.get()}", flush=True)
         print(f"SMOKE_LOCAL={self.local_text.get()}", flush=True)
+        print(f"SMOKE_RDP_SESSION={self.rdp_session_text.get()}", flush=True)
         print(f"SMOKE_STARTUP={self.startup_text.get()}", flush=True)
+        print(f"SMOKE_FRPS_VERSION={self.frps_version_text.get()}", flush=True)
+        print(f"SMOKE_FRPC_VERSION={self.frpc_version_text.get()}", flush=True)
+        print(f"SMOKE_UPDATE={self.update_text.get()}", flush=True)
         print(f"SMOKE_HEARTBEATS={self.tick_count}", flush=True)
         print(f"SMOKE_CLIENTS={self.client_list.size()}", flush=True)
         for index in range(self.client_list.size()):
@@ -1195,6 +1509,11 @@ class FrpUi:
             if status.get("error"):
                 self.log(status["error"])
             self.post_ui(lambda: self.server_text.set(line))
+            try:
+                rdp_text = format_rdp_session_status(active_rdp_sessions())
+            except OSError as exc:
+                rdp_text = f"RDP session status unavailable: {exc}"
+            self.post_ui(lambda text=rdp_text: self.rdp_session_text.set(text))
             processes = self.daemon.process_snapshot()
             profile = self.daemon.active_profile(processes)
             local_running = self.daemon.is_running(processes)

@@ -9,6 +9,21 @@ import frp_ui
 
 
 class CommandTests(unittest.TestCase):
+    def test_version_output_is_normalized(self):
+        self.assertEqual(frp_ui.normalize_version("frpc version 0.71.0\n"), "0.71.0")
+
+    def test_update_summary_names_outdated_component(self):
+        self.assertEqual(
+            frp_ui.update_summary("0.70.0", "0.71.0", "0.71.0", "0.71.0"),
+            "Update available for frps: v0.71.0    pinned v0.71.0",
+        )
+
+    def test_update_summary_reports_version_mismatch(self):
+        self.assertEqual(
+            frp_ui.update_summary("0.72.0", "0.71.0", "0.71.0", "0.71.0"),
+            "Version mismatch: frps v0.72.0, frpc v0.71.0    pinned v0.71.0",
+        )
+
     def test_config_directory_takes_priority_with_legacy_fallback(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -182,6 +197,73 @@ class ClientInventoryTests(unittest.TestCase):
 
     def test_offline_known_clients_are_not_returned(self):
         self.assertEqual(self.inventory.clients(set()), [])
+
+    def test_dashboard_annotations_replace_static_hostname(self):
+        self.inventory.config["frps_dashboard"]["enabled"] = True
+        self.inventory.config["known_clients"][1]["hostname"] = "WINDOWS-B"
+        self.inventory.dashboard_request = Mock(
+            return_value={
+                "proxies": [
+                    {
+                        "name": "win-b-rdp",
+                        "status": "online",
+                        "conf": {
+                            "remotePort": 63390,
+                            "annotations": {"hostname": "REAL-PC", "client_id": "win-b-rdp"},
+                        },
+                    }
+                ]
+            }
+        )
+
+        clients = self.inventory.clients({63390})
+
+        self.assertEqual(clients[0]["hostname"], "REAL-PC")
+
+    def test_dashboard_client_id_resolves_reported_hostname(self):
+        self.inventory.config["frps_dashboard"]["enabled"] = True
+
+        def dashboard_response(path):
+            if path == "/api/clients":
+                return [{"clientID": "client-42", "hostname": "TERRE", "clientIP": "192.0.2.20"}]
+            return {
+                "proxies": [
+                    {
+                        "name": "win-b-rdp",
+                        "status": "online",
+                        "clientID": "client-42",
+                        "conf": {"remotePort": 63390},
+                    }
+                ]
+            }
+
+        self.inventory.dashboard_request = Mock(side_effect=dashboard_response)
+
+        clients = self.inventory.clients({63390})
+
+        self.assertEqual(clients[0]["hostname"], "TERRE")
+        self.assertEqual(clients[0]["client_ip"], "192.0.2.20")
+
+
+class RdpSessionTests(unittest.TestCase):
+    def test_no_active_session_message(self):
+        self.assertEqual(
+            frp_ui.format_rdp_session_status([]),
+            "Not currently controlled through RDP",
+        )
+
+    def test_client_name_address_and_user_are_displayed(self):
+        text = frp_ui.format_rdp_session_status(
+            [
+                {
+                    "client_name": "OPERATOR-PC",
+                    "client_address": "192.0.2.10",
+                    "username": "DOMAIN\\alice",
+                }
+            ]
+        )
+
+        self.assertEqual(text, "RDP active: OPERATOR-PC (192.0.2.10) -> DOMAIN\\alice")
 
 
 if __name__ == "__main__":

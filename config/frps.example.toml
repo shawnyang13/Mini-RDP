@@ -11,9 +11,9 @@ allowPorts = [
 log.to = "console"
 log.level = "info"
 
-# Optional: enable this for the Python UI client list.
-# Keep this port restricted by firewall or listen on 127.0.0.1 with an SSH tunnel.
-# webServer.addr = "127.0.0.1"
-# webServer.port = 7500
+# The Manager reads this loopback-only API over SSH. Do not expose it publicly.
+webServer.addr = "127.0.0.1"
+webServer.port = 5000
+# Authentication is optional while this remains loopback-only.
 # webServer.user = "admin"
 # webServer.password = "CHANGE_THIS_PASSWORD"
