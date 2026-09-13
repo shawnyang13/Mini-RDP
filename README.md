@@ -307,6 +307,11 @@ python -m pip install -r .\manage\requirements.txt
 `C:\Program Files\frp`。UI 配置中的 `local_client.frpc_path` 应指向
 `C:\Program Files\frp\frpc.exe`。
 
+Settings 中的 “Enable at sign-in” 注册的是后台 supervisor，不是 Manager 图形界面。
+该计划任务在当前用户登录 Windows 时启动；supervisor 会在 daemon 异常退出后 5 秒重新拉起，
+任务自身异常退出时 Windows 也会在一分钟后重启任务。daemon 运行期间会生成
+`runtime/frpc-ui.toml`，并统一启动和监控其中配置的 RDP、SSH 等全部代理。
+
 frpc 连接时会向 frps 上报 Windows 主机名，本项目生成的配置还会写入主机名注解作为兼容信息。
 Manager 从 `127.0.0.1:5000` 的 frps API 按 `clientID` 关联代理与客户端，因此
 “Connected clients”不再依赖 `WINDOWS-A/WINDOWS-B` 之类的静态占位。Manager 还会通过
@@ -322,6 +327,7 @@ Windows WTS API 显示本机当前是否存在活动 RDP 会话，以及控制�
   {
     "name": "win-a-wsl-ssh",
     "type": "tcp",
+    "service": "SSH",
     "local_ip": "127.0.0.1",
     "local_port": 22,
     "remote_port": 6000

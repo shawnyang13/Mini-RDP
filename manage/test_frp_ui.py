@@ -67,6 +67,66 @@ class CommandTests(unittest.TestCase):
         self.assertIn("timed out", stderr)
 
 
+class StartupManagerTests(unittest.TestCase):
+    def manager(self):
+        return frp_ui.StartupManager({"startup": {"name": "FRP Windows frpc Daemon"}})
+
+    def test_legacy_config_name_migrates_to_frpc_daemon_name(self):
+        manager = frp_ui.StartupManager({"startup": {"name": "FRP Windows UI Daemon"}})
+
+        self.assertEqual(manager.task_name(), "FRP Windows frpc Daemon")
+
+    def test_scheduled_task_reports_failure_restart(self):
+        manager = self.manager()
+        manager._task_info = Mock(
+            return_value={"state": "Running", "restart_count": 999, "restart_interval": "PT1M"}
+        )
+        manager._registry_entry = Mock(return_value="")
+
+        self.assertEqual(
+            manager.details(),
+            {
+                "status": "enabled",
+                "restart": "enabled",
+                "entry": "FRP Windows frpc Daemon",
+            },
+        )
+
+    def test_legacy_run_entry_has_no_failure_restart(self):
+        manager = self.manager()
+        manager._task_info = Mock(return_value=None)
+        manager._registry_entry = Mock(return_value="FRP Windows UI Daemon")
+
+        self.assertEqual(
+            manager.details(),
+            {
+                "status": "enabled (legacy Run entry)",
+                "restart": "disabled",
+                "entry": "FRP Windows UI Daemon",
+            },
+        )
+
+    def test_enable_registers_and_starts_resilient_task(self):
+        manager = self.manager()
+        manager._powershell = Mock(side_effect=[(0, "", ""), (0, "", "")])
+        manager._stop_existing_daemons = Mock(return_value=[])
+        manager._delete_registry_entries = Mock(return_value=[])
+
+        code, stdout, stderr = manager.enable()
+
+        self.assertEqual(code, 0)
+        self.assertIn("automatic restart", stdout)
+        self.assertEqual(stderr, "")
+        registration_script = manager._powershell.call_args_list[0].args[0]
+        self.assertIn("New-ScheduledTaskTrigger -AtLogOn", registration_script)
+        self.assertIn("-RestartCount 999", registration_script)
+        self.assertIn("-RestartInterval (New-TimeSpan -Minutes 1)", registration_script)
+        self.assertIn("-ExecutionTimeLimit (New-TimeSpan -Seconds 0)", registration_script)
+        self.assertIn("--supervisor", registration_script)
+        self.assertIn("Start-ScheduledTask", manager._powershell.call_args_list[1].args[0])
+        manager._delete_registry_entries.assert_called_once_with()
+
+
 class DaemonMonitorTests(unittest.TestCase):
     def manager(self):
         return frp_ui.FrpcDaemon({}, lambda _: None, persist_allocations=False, run_monitor=False)
@@ -110,6 +170,7 @@ class DaemonMonitorTests(unittest.TestCase):
         self.assertIn('name = "jupitor-wsl-ssh"', content)
         self.assertIn("localPort = 22", content)
         self.assertIn("remotePort = 6000", content)
+        self.assertIn('service = "SSH"', content)
 
     def test_extra_proxy_validation_reports_its_json_path(self):
         with self.assertRaisesRegex(ValueError, r"extra_proxies\[0\]\.remote_port"):
@@ -143,6 +204,39 @@ class DaemonMonitorTests(unittest.TestCase):
         manager._monitor_once()
 
         manager._launch.assert_called_once_with()
+
+    @patch("frp_ui.frp_supervisor_processes", return_value=[{"ProcessId": 51}])
+    @patch("frp_ui.frp_daemon_processes", return_value=[])
+    def test_disconnect_stops_supervisor(self, _daemons, _supervisors):
+        manager = self.manager()
+        manager.terminate_pid = Mock(return_value="")
+
+        self.assertEqual(manager.stop_background_daemon(), [])
+
+        manager.terminate_pid.assert_called_once_with(51, allow_elevation=False)
+
+    @patch("frp_ui.frp_supervisor_processes", return_value=[])
+    @patch("frp_ui.frp_daemon_processes", return_value=[])
+    @patch("frp_ui.StartupManager.start_task", return_value=(0, "", ""))
+    @patch(
+        "frp_ui.StartupManager._task_info",
+        return_value={"state": "Ready", "restart_count": 999, "restart_interval": "PT1M"},
+    )
+    @patch("frp_ui.subprocess.Popen")
+    def test_connect_restarts_registered_supervisor(
+        self,
+        popen,
+        _task_info,
+        start_task,
+        _daemons,
+        _supervisors,
+    ):
+        manager = self.manager()
+
+        manager.start_background_daemon()
+
+        start_task.assert_called_once_with()
+        popen.assert_not_called()
 
     def test_process_snapshot_can_be_reused(self):
         manager = self.manager()
@@ -241,25 +335,20 @@ class ClientInventoryTests(unittest.TestCase):
         self.inventory = frp_ui.ClientInventory(
             {
                 "frps_dashboard": {"enabled": False},
-                "known_clients": [
-                    {"name": "win-a-rdp", "remote_port": 63389},
-                    {"name": "win-b-rdp", "remote_port": 63390},
-                ],
             }
         )
 
-    def test_only_online_known_clients_are_returned(self):
-        self.assertEqual(
-            self.inventory.clients({63390}),
-            [{"name": "win-b-rdp", "remote_port": 63390, "status": "online"}],
-        )
+    def test_disabled_dashboard_returns_no_clients(self):
+        self.assertEqual(self.inventory.clients(), [])
 
-    def test_offline_known_clients_are_not_returned(self):
-        self.assertEqual(self.inventory.clients(set()), [])
+    def test_proxy_service_label_distinguishes_ssh_and_rdp(self):
+        self.assertEqual(frp_ui.proxy_service_label("terre-wsl-ssh"), "SSH")
+        self.assertEqual(frp_ui.proxy_service_label("terre-rdp"), "RDP")
+        self.assertEqual(frp_ui.proxy_service_label("custom-tcp"), "TCP")
+        self.assertEqual(frp_ui.proxy_service_label("custom", {"service": "api"}), "API")
 
     def test_dashboard_annotations_replace_static_hostname(self):
         self.inventory.config["frps_dashboard"]["enabled"] = True
-        self.inventory.config["known_clients"][1]["hostname"] = "WINDOWS-B"
         self.inventory.dashboard_request = Mock(
             return_value={
                 "proxies": [
@@ -275,9 +364,10 @@ class ClientInventoryTests(unittest.TestCase):
             }
         )
 
-        clients = self.inventory.clients({63390})
+        clients = self.inventory.clients()
 
-        self.assertEqual(clients[0]["hostname"], "REAL-PC")
+        client = next(item for item in clients if item["name"] == "win-b-rdp")
+        self.assertEqual(client["hostname"], "REAL-PC")
 
     def test_dashboard_client_id_resolves_reported_hostname(self):
         self.inventory.config["frps_dashboard"]["enabled"] = True
@@ -298,10 +388,32 @@ class ClientInventoryTests(unittest.TestCase):
 
         self.inventory.dashboard_request = Mock(side_effect=dashboard_response)
 
-        clients = self.inventory.clients({63390})
+        clients = self.inventory.clients()
 
-        self.assertEqual(clients[0]["hostname"], "TERRE")
-        self.assertEqual(clients[0]["client_ip"], "192.0.2.20")
+        client = next(item for item in clients if item["name"] == "win-b-rdp")
+        self.assertEqual(client["hostname"], "TERRE")
+        self.assertEqual(client["client_ip"], "192.0.2.20")
+
+    def test_offline_dashboard_service_is_filtered(self):
+        self.inventory.config["frps_dashboard"]["enabled"] = True
+        self.inventory.dashboard_request = Mock(
+            side_effect=[
+                [],
+                {
+                    "proxies": [
+                        {
+                            "name": "terre-wsl-ssh",
+                            "status": "offline",
+                            "conf": {"remotePort": 6001},
+                        }
+                    ]
+                },
+            ]
+        )
+
+        clients = self.inventory.clients()
+
+        self.assertFalse(any(item["name"] == "terre-wsl-ssh" for item in clients))
 
 
 class RdpSessionTests(unittest.TestCase):
@@ -323,6 +435,43 @@ class RdpSessionTests(unittest.TestCase):
         )
 
         self.assertEqual(text, "RDP active: OPERATOR-PC (192.0.2.10) -> DOMAIN\\alice")
+
+
+class ClientListTests(unittest.TestCase):
+    @patch("frp_ui.socket.gethostname", return_value="Jupitor")
+    def test_local_ssh_is_kept_and_local_rdp_is_not_duplicated(self, _hostname):
+        ui = frp_ui.FrpUi.__new__(frp_ui.FrpUi)
+        ui.client_list = Mock()
+        ui.local_hostname = "jupitor"
+        ui.local_proxy_names = {"jupitor-rdp"}
+        ui.local_display_name = "jupitor-rdp"
+
+        ui.set_clients(
+            [
+                {
+                    "name": "jupitor-rdp",
+                    "hostname": "Jupitor",
+                    "remote_port": 63380,
+                    "status": "online",
+                    "service": "RDP",
+                },
+                {
+                    "name": "jupitor-wsl-ssh",
+                    "hostname": "Jupitor",
+                    "remote_port": 6000,
+                    "status": "online",
+                    "service": "SSH",
+                },
+            ],
+            local_active=True,
+            profile={"name": "jupitor-rdp", "remote_port": 63380},
+            local_running=True,
+        )
+
+        rows = [call.args[1] for call in ui.client_list.insert.call_args_list]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(any("SSH    local" in row and "jupitor-wsl-ssh" in row for row in rows))
+        self.assertTrue(any("RDP    local" in row and "status=connected" in row for row in rows))
 
 
 if __name__ == "__main__":

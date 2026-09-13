@@ -267,6 +267,19 @@ def frp_daemon_processes():
     ]
 
 
+def frp_supervisor_processes():
+    if os.name != "nt":
+        return []
+    script_path = str(Path(__file__).resolve()).lower()
+    processes = windows_processes_by_name("python.exe") + windows_processes_by_name("pythonw.exe")
+    return [
+        item
+        for item in processes
+        if script_path in str(item.get("CommandLine") or "").lower()
+        and "--supervisor" in str(item.get("CommandLine") or "").lower()
+    ]
+
+
 def acquire_windows_mutex(name):
     if os.name != "nt":
         return None, False
@@ -373,6 +386,19 @@ def validated_local_client(config):
     }
 
 
+def proxy_service_label(name, annotations=None):
+    annotations = annotations if isinstance(annotations, dict) else {}
+    explicit = str(annotations.get("service") or "").strip()
+    if explicit:
+        return explicit.upper()
+    parts = {part for part in re.split(r"[^a-z0-9]+", str(name or "").lower()) if part}
+    if "ssh" in parts:
+        return "SSH"
+    if "rdp" in parts:
+        return "RDP"
+    return "TCP"
+
+
 def validated_extra_proxies(config):
     proxies = config.get("extra_proxies", [])
     if not isinstance(proxies, list):
@@ -393,6 +419,7 @@ def validated_extra_proxies(config):
                 "local_ip": str(proxy.get("local_ip", "127.0.0.1")).strip() or "127.0.0.1",
                 "local_port": require_port(proxy, "local_port", section),
                 "remote_port": require_port(proxy, "remote_port", section),
+                "service": proxy_service_label(proxy.get("name"), proxy),
             }
         )
     return validated
@@ -429,51 +456,108 @@ def pythonw_path():
 
 class StartupManager:
     RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    DEFAULT_TASK_NAME = "FRP Windows frpc Daemon"
+    LEGACY_NAMES = ("FRP Windows UI Daemon",)
 
     def __init__(self, config):
         self.config = config
 
     def task_name(self):
         startup = self.config.get("startup", {})
-        return startup.get("name", startup.get("task_name", "FRP Windows UI Daemon"))
+        name = startup.get("name", startup.get("task_name", self.DEFAULT_TASK_NAME))
+        return self.DEFAULT_TASK_NAME if name in self.LEGACY_NAMES else name
 
-    def command(self):
-        return subprocess.list2cmdline([pythonw_path(), str(Path(__file__).resolve()), "--daemon"])
+    def task_names(self):
+        return tuple(dict.fromkeys((self.task_name(), *self.LEGACY_NAMES)))
+
+    @staticmethod
+    def _powershell_quote(value):
+        return "'" + str(value).replace("'", "''") + "'"
+
+    def _powershell(self, script, timeout=15):
+        return run_command(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+            timeout=timeout,
+        )
+
+    def _task_info(self, name):
+        quoted_name = self._powershell_quote(name)
+        script = (
+            "$ErrorActionPreference = 'Stop'; "
+            f"$task = Get-ScheduledTask -TaskName {quoted_name} -ErrorAction SilentlyContinue | Select-Object -First 1; "
+            "if ($null -eq $task) { exit 3 }; "
+            "[pscustomobject]@{ "
+            "state = [string]$task.State; "
+            "restart_count = [int]$task.Settings.RestartCount; "
+            "restart_interval = [string]$task.Settings.RestartInterval "
+            "} | ConvertTo-Json -Compress"
+        )
+        code, stdout, stderr = self._powershell(script, timeout=10)
+        if code == 3:
+            return None
+        if code != 0:
+            raise RuntimeError(stderr or stdout or f"Unable to query scheduled task {name}.")
+        try:
+            return json.loads(stdout)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Invalid scheduled task status for {name}.") from exc
+
+    def _registry_entry(self):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.RUN_KEY) as key:
+                for name in self.task_names():
+                    try:
+                        winreg.QueryValueEx(key, name)
+                        return name
+                    except FileNotFoundError:
+                        continue
+        except FileNotFoundError:
+            pass
+        return ""
+
+    def details(self):
+        if not self.is_supported():
+            return {"status": "unsupported", "restart": "unsupported", "entry": self.task_name()}
+
+        query_failed = False
+        for name in self.task_names():
+            try:
+                info = self._task_info(name)
+            except RuntimeError:
+                query_failed = True
+                continue
+            if info is None:
+                continue
+            enabled = str(info.get("state", "")).lower() != "disabled"
+            restart_enabled = int(info.get("restart_count") or 0) > 0 and bool(info.get("restart_interval"))
+            status = "enabled" if enabled else "disabled"
+            if name != self.task_name():
+                status += " (legacy task)"
+            return {
+                "status": status,
+                "restart": "enabled" if restart_enabled else "disabled",
+                "entry": name,
+            }
+
+        registry_name = self._registry_entry()
+        if registry_name:
+            return {
+                "status": "enabled (legacy Run entry)",
+                "restart": "disabled",
+                "entry": registry_name,
+            }
+        if query_failed:
+            return {"status": "error", "restart": "unknown", "entry": self.task_name()}
+        return {"status": "disabled", "restart": "disabled", "entry": self.task_name()}
 
     def is_supported(self):
         return os.name == "nt"
 
     def status(self):
-        if not self.is_supported():
-            return "unsupported"
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.RUN_KEY) as key:
-                winreg.QueryValueEx(key, self.task_name())
-            return "enabled"
-        except FileNotFoundError:
-            pass
-        except OSError:
-            return "error"
+        return self.details()["status"]
 
-        # Recognize startup tasks created by older versions so they can still be disabled.
-        code, _, _ = run_command(["schtasks", "/Query", "/TN", self.task_name()], timeout=8)
-        if code != 0:
-            return "disabled"
-        return "enabled (legacy task)"
-
-    def enable(self):
-        if not self.is_supported():
-            return 1, "", "Startup is only supported on Windows."
-        try:
-            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, self.RUN_KEY) as key:
-                winreg.SetValueEx(key, self.task_name(), 0, winreg.REG_SZ, self.command())
-            return 0, "Startup enabled for the current user.", ""
-        except OSError as exc:
-            return 1, "", f"Unable to enable startup: {exc}"
-
-    def disable(self):
-        if not self.is_supported():
-            return 1, "", "Startup is only supported on Windows."
+    def _delete_registry_entries(self):
+        errors = []
         try:
             with winreg.OpenKey(
                 winreg.HKEY_CURRENT_USER,
@@ -481,16 +565,107 @@ class StartupManager:
                 0,
                 winreg.KEY_SET_VALUE,
             ) as key:
-                winreg.DeleteValue(key, self.task_name())
+                for name in self.task_names():
+                    try:
+                        winreg.DeleteValue(key, name)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        errors.append(f"{name}: {exc}")
         except FileNotFoundError:
             pass
         except OSError as exc:
-            return 1, "", f"Unable to disable startup: {exc}"
+            errors.append(str(exc))
+        return errors
 
-        code, _, _ = run_command(["schtasks", "/Query", "/TN", self.task_name()], timeout=8)
-        if code == 0:
-            return run_command(["schtasks", "/Delete", "/F", "/TN", self.task_name()], timeout=15)
-        return 0, "Startup disabled for the current user.", ""
+    def _stop_existing_daemons(self):
+        errors = []
+        seen = set()
+
+        def stop_processes(processes):
+            for process in processes:
+                pid = int(process.get("ProcessId") or 0)
+                if not pid or pid == os.getpid() or pid in seen:
+                    continue
+                seen.add(pid)
+                code, stdout, stderr = run_command(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=10)
+                if code:
+                    errors.append(stderr or stdout or f"Unable to stop frpc daemon PID {pid}.")
+
+        stop_processes(frp_supervisor_processes())
+        stop_processes(frp_daemon_processes())
+        return errors
+
+    def start_task(self):
+        if not self.is_supported():
+            return 1, "", "frpc daemon startup is only supported on Windows."
+        name = self._powershell_quote(self.task_name())
+        script = "$ErrorActionPreference = 'Stop'; " f"Start-ScheduledTask -TaskName {name}"
+        return self._powershell(script, timeout=15)
+
+    def enable(self):
+        if not self.is_supported():
+            return 1, "", "frpc daemon startup is only supported on Windows."
+
+        name = self._powershell_quote(self.task_name())
+        executable = self._powershell_quote(pythonw_path())
+        arguments = self._powershell_quote(subprocess.list2cmdline([str(Path(__file__).resolve()), "--supervisor"]))
+        working_directory = self._powershell_quote(str(PROJECT_DIR))
+        legacy_names = ", ".join(self._powershell_quote(item) for item in self.LEGACY_NAMES if item != self.task_name())
+        remove_legacy = ""
+        if legacy_names:
+            remove_legacy = (
+                f"@({legacy_names}) | ForEach-Object {{ "
+                "Unregister-ScheduledTask -TaskName $_ -Confirm:$false -ErrorAction SilentlyContinue }; "
+            )
+        script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; "
+            f"$action = New-ScheduledTaskAction -Execute {executable} -Argument {arguments} "
+            f"-WorkingDirectory {working_directory}; "
+            "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user; "
+            "$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited; "
+            "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+            "-StartWhenAvailable -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) "
+            "-ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew; "
+            f"Register-ScheduledTask -TaskName {name} -Action $action -Trigger $trigger -Principal $principal "
+            "-Settings $settings -Description 'Starts and supervises the FRP client daemon.' -Force | Out-Null; "
+            + remove_legacy
+        )
+        code, stdout, stderr = self._powershell(script, timeout=30)
+        if code:
+            return code, stdout, stderr or "Unable to register the frpc daemon scheduled task."
+
+        stop_errors = self._stop_existing_daemons()
+        code, stdout, stderr = self.start_task()
+        if code:
+            return code, stdout, stderr or "The task was registered but the frpc daemon could not be started."
+
+        registry_errors = self._delete_registry_entries()
+        warnings = stop_errors + registry_errors
+        message = "frpc daemon enabled at sign-in with automatic restart after failure."
+        if warnings:
+            message += " Warning: " + "; ".join(warnings)
+        return 0, message, ""
+
+    def disable(self):
+        if not self.is_supported():
+            return 1, "", "frpc daemon startup is only supported on Windows."
+        names = ", ".join(self._powershell_quote(item) for item in self.task_names())
+        script = (
+            "$ErrorActionPreference = 'Stop'; "
+            f"@({names}) | ForEach-Object {{ "
+            "$task = Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue; "
+            "if ($null -ne $task) { Unregister-ScheduledTask -TaskName $_ -Confirm:$false } "
+            "}"
+        )
+        code, stdout, stderr = self._powershell(script, timeout=20)
+        if code:
+            return code, stdout, stderr or "Unable to remove the frpc daemon scheduled task."
+        registry_errors = self._delete_registry_entries()
+        if registry_errors:
+            return 1, "", "Unable to remove legacy startup entries: " + "; ".join(registry_errors)
+        return 0, "frpc daemon sign-in startup disabled. The currently running daemon was not stopped.", ""
 
 
 class RemoteServer:
@@ -803,6 +978,9 @@ type = "{proxy["type"]}"
 localIP = "{proxy["local_ip"]}"
 localPort = {proxy["local_port"]}
 remotePort = {proxy["remote_port"]}
+
+[proxies.annotations]
+service = "{proxy["service"]}"
 '''
         config_path.write_text(content, encoding="ascii")
         return config_path
@@ -827,6 +1005,27 @@ remotePort = {proxy["remote_port"]}
             if existing:
                 self.log(f"Local frpc daemon already running: pid {', '.join(map(str, existing))}.")
                 return
+            supervisors = [
+                int(item["ProcessId"])
+                for item in frp_supervisor_processes()
+                if item.get("ProcessId") and int(item["ProcessId"]) != os.getpid()
+            ]
+            if supervisors:
+                self.log(f"Local frpc supervisor already running: pid {', '.join(map(str, supervisors))}.")
+                return
+
+            startup = StartupManager(self.config)
+            try:
+                task_info = startup._task_info(startup.task_name())
+            except RuntimeError:
+                task_info = None
+            if task_info and str(task_info.get("state", "")).lower() != "disabled":
+                code, stdout, stderr = startup.start_task()
+                if code == 0:
+                    self.log("Local frpc supervisor start requested from Task Scheduler.")
+                    return
+                self.log(stderr or stdout or "Unable to start the frpc supervisor task; starting daemon directly.")
+
             executable = pythonw_path()
             creationflags = 0
             if os.name == "nt":
@@ -845,6 +1044,12 @@ remotePort = {proxy["remote_port"]}
     def stop_background_daemon(self):
         current_pid = os.getpid()
         errors = []
+        for item in frp_supervisor_processes():
+            pid = int(item.get("ProcessId") or 0)
+            if pid and pid != current_pid:
+                error = self.terminate_pid(pid, allow_elevation=False)
+                if error:
+                    errors.append(error)
         for item in frp_daemon_processes():
             pid = int(item.get("ProcessId") or 0)
             if pid and pid != current_pid:
@@ -1094,7 +1299,12 @@ class ClientInventory:
                 remote_port = item.get("remote_port") or conf.get("remotePort")
                 status = item.get("status") or item.get("phase") or "online"
                 if name:
-                    client = {"name": name, "remote_port": remote_port, "status": status, "rdp": True}
+                    client = {
+                        "name": name,
+                        "remote_port": remote_port,
+                        "status": status,
+                        "service": proxy_service_label(name, annotations),
+                    }
                     client_id = item.get("clientID") or annotations.get("client_id") or annotations.get("clientID")
                     detail = client_details.get(str(client_id), {})
                     hostname = annotations.get("hostname") or annotations.get("host") or detail.get("hostname")
@@ -1109,15 +1319,8 @@ class ClientInventory:
                 break
         return clients
 
-    def clients(self, active_ports):
+    def clients(self):
         by_name = {}
-        for item in self.config.get("known_clients", []):
-            try:
-                port = int(item.get("remote_port"))
-            except (TypeError, ValueError):
-                continue
-            if port in active_ports:
-                by_name[item.get("name", "")] = dict(item, status="online")
         for item in self.dashboard_clients():
             if str(item.get("status", "online")).lower() not in {"online", "running", "active"}:
                 continue
@@ -1157,7 +1360,7 @@ class FrpUi:
 
         self.server_text = StringVar(value="Server: loading...")
         self.local_text = StringVar(value="Local frpc: stopped")
-        self.startup_text = StringVar(value="Startup: checking...")
+        self.startup_text = StringVar(value="frpc daemon at sign-in: checking...")
         self.rdp_session_text = StringVar(value="RDP session: checking...")
         self.token_text = StringVar(value=self.mask_token())
         self.frps_version_text = StringVar(value="frps: checking...")
@@ -1233,7 +1436,7 @@ class FrpUi:
         rdp_session.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(12, 0))
         self._status_label(rdp_session, self.rdp_session_text).pack(fill=X, padx=14, pady=(0, 14))
 
-        middle = self._card(shell, "Connected clients")
+        middle = self._card(shell, "Client services")
         middle.pack(side=TOP, fill=BOTH, expand=True, pady=(0, 12))
         client_body = Frame(middle, bg=self.COLORS["panel"])
         client_body.pack(fill=BOTH, expand=True, padx=14, pady=(0, 10))
@@ -1255,7 +1458,10 @@ class FrpUi:
         self.client_list.configure(yscrollcommand=client_scroll.set)
         self.client_list.pack(side=LEFT, fill=BOTH, expand=True)
         client_scroll.pack(side=RIGHT, fill=Y)
-        self._action_button(middle, "Open selected RDP", self.open_rdp, "accent").pack(anchor="e", padx=14, pady=(0, 14))
+        client_actions = Frame(middle, bg=self.COLORS["panel"])
+        client_actions.pack(fill=X, padx=14, pady=(0, 14))
+        self._action_button(client_actions, "Refresh status", self.refresh_async, "secondary").pack(side=LEFT)
+        self._action_button(client_actions, "Open selected RDP", self.open_rdp, "accent").pack(side=RIGHT)
 
         bottom = self._card(shell, "Activity log")
         bottom.pack(side=TOP, fill=BOTH, expand=True)
@@ -1330,13 +1536,13 @@ class FrpUi:
         version_actions.pack(fill=X, padx=14, pady=(0, 14))
         self._action_button(version_actions, "Check updates", self.refresh_versions_async, "accent").pack(side=LEFT)
 
-        startup = self._card(shell, "Startup daemon")
+        startup = self._card(shell, "frpc daemon startup")
         startup.pack(fill=X, pady=(0, 12))
         self._status_label(startup, self.startup_text).pack(fill=X, padx=14, pady=(0, 10))
         startup_actions = Frame(startup, bg=self.COLORS["panel"])
         startup_actions.pack(fill=X, padx=14, pady=(0, 14))
-        self._action_button(startup_actions, "Enable startup", self.enable_startup, "secondary").pack(side=LEFT, padx=(0, 8))
-        self._action_button(startup_actions, "Disable startup", self.disable_startup, "secondary").pack(side=LEFT)
+        self._action_button(startup_actions, "Enable at sign-in", self.enable_startup, "secondary").pack(side=LEFT, padx=(0, 8))
+        self._action_button(startup_actions, "Disable at sign-in", self.disable_startup, "secondary").pack(side=LEFT)
 
         token = self._card(shell, "Security token")
         token.pack(fill=X)
@@ -1522,16 +1728,16 @@ class FrpUi:
             self.log_list.yview_moveto(1)
         self.post_ui(append)
 
-    def refresh_async(self):
-        threading.Thread(target=self.refresh, daemon=True).start()
+    def refresh_async(self, wait=True):
+        threading.Thread(target=self.refresh, args=(wait,), daemon=True).start()
 
     def schedule_refresh(self):
         seconds = int(self.config.get("poll_seconds", 5) or 5)
-        self.refresh_async()
+        self.refresh_async(wait=False)
         self.safe_after(max(seconds, 1) * 1000, self.schedule_refresh)
 
-    def refresh(self):
-        if not self.refresh_lock.acquire(blocking=False):
+    def refresh(self, wait=True):
+        if not self.refresh_lock.acquire(blocking=wait):
             return
         try:
             status = self.remote.status()
@@ -1558,7 +1764,7 @@ class FrpUi:
             except (RuntimeError, TypeError, ValueError) as exc:
                 active_ports = set()
                 self.log(f"Remote client status unavailable: {exc}")
-            clients = self.inventory.clients(active_ports)
+            clients = self.inventory.clients()
             try:
                 local_active = int(profile.get("remote_port")) in active_ports
             except (TypeError, ValueError):
@@ -1575,19 +1781,42 @@ class FrpUi:
             self.local_proxy_names.add(active_name)
             self.local_display_name = active_name
         local_name = self.local_display_name
+        seen_names = set()
+        rows = []
         for client in clients:
+            name = client.get("name")
             host = str(client.get("hostname") or client.get("name") or "").lower()
-            if host == self.local_hostname or client.get("name") in self.local_proxy_names:
-                continue
-            role = "RDP"
+            is_local = host == self.local_hostname or name in self.local_proxy_names
+            service = client.get("service") or proxy_service_label(client.get("name"), client)
             port = client.get("remote_port") or "-"
             status = client.get("status") or "-"
-            self.client_list.insert(END, f"{role:5}  {client.get('name')}  host={client.get('hostname', '-')}  port={port}  status={status}")
-        if local_name:
+            if is_local and name == local_name:
+                status = "connected" if local_active else ("running" if local_running else "disconnected")
+                port = profile.get("remote_port") if local_running else None
+                port = port or "-"
+            scope = "local " if is_local else "remote"
+            rows.append(
+                (
+                    is_local,
+                    f"{service:5}  {scope}  {name}  "
+                    f"host={client.get('hostname', '-')}  port={port}  status={status}",
+                )
+            )
+            seen_names.add(name)
+        if local_name and local_name not in seen_names:
             status = "connected" if local_active else ("running" if local_running else "disconnected")
             port = profile.get("remote_port") if local_running else None
             port = port or "-"
-            self.client_list.insert(END, f"local  {local_name}  host={socket.gethostname()}  port={port}  status={status}")
+            service = proxy_service_label(local_name)
+            rows.append(
+                (
+                    True,
+                    f"{service:5}  local   {local_name}  "
+                    f"host={socket.gethostname()}  port={port}  status={status}",
+                )
+            )
+        for _, row in sorted(rows, key=lambda item: item[0]):
+            self.client_list.insert(END, row)
 
     def start_frps(self):
         threading.Thread(target=self._service_action, args=("start",), daemon=True).start()
@@ -1712,11 +1941,14 @@ class FrpUi:
 
     def _update_startup_text(self):
         try:
-            status = self.startup.status()
+            details = self.startup.details()
         except Exception as exc:
-            status = "error"
+            details = {"status": "error", "restart": "unknown", "entry": self.startup.task_name()}
             self.log(f"Startup status check failed: {exc}")
-        text = f"Startup daemon: {status}    entry: {self.startup.task_name()}"
+        text = (
+            f"frpc daemon at sign-in: {details['status']}    "
+            f"restart after failure: {details['restart']}    task: {details['entry']}"
+        )
         self.post_ui(lambda: self.startup_text.set(text))
 
     def open_rdp(self):
@@ -1725,6 +1957,9 @@ class FrpUi:
             messagebox.showinfo("RDP", "Select a client first.")
             return
         text = self.client_list.get(selection[0])
+        if text.split(maxsplit=1)[0].upper() != "RDP":
+            messagebox.showinfo("RDP", "The selected service is not RDP.")
+            return
         port = None
         for part in text.split():
             if part.startswith("port="):
@@ -1762,6 +1997,29 @@ def run_daemon(config):
         close_windows_handle(mutex)
 
 
+def run_supervisor(config):
+    mutex, already_running = acquire_windows_mutex(r"Local\FRPWindowsUIDaemonSupervisor")
+    if already_running:
+        close_windows_handle(mutex)
+        return
+
+    try:
+        command = [pythonw_path(), str(Path(__file__).resolve()), "--daemon"]
+        while True:
+            process = subprocess.Popen(
+                command,
+                cwd=str(PROJECT_DIR),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            exit_code = process.wait()
+            daemon_log(config, f"frpc daemon exited with code {exit_code}; restarting in 5 seconds.")
+            time.sleep(5)
+    finally:
+        close_windows_handle(mutex)
+
+
 def run_check(config, check_auto_port=False):
     if check_auto_port:
         config = json.loads(json.dumps(config))
@@ -1790,7 +2048,13 @@ def run_check(config, check_auto_port=False):
         print(f"Remote control warning: {control_error}")
 
     startup = StartupManager(config)
-    print(f"Startup: {startup.status()} entry={startup.task_name()}")
+    startup_details = startup.details()
+    print(
+        "frpc daemon at sign-in: "
+        f"{startup_details['status']} "
+        f"restart_after_failure={startup_details['restart']} "
+        f"task={startup_details['entry']}"
+    )
     daemon_pids = [int(item["ProcessId"]) for item in frp_daemon_processes() if item.get("ProcessId")]
     print(f"Daemon: {'running' if daemon_pids else 'stopped'} pids={daemon_pids}")
     print(f"Token: {'configured' if config.get('local_client', {}).get('token') not in ('', 'YOUR_TOKEN') else 'not configured'}")
@@ -1831,6 +2095,7 @@ def run_check(config, check_auto_port=False):
 def main():
     parser = argparse.ArgumentParser(description="FRP Windows UI and local frpc daemon")
     parser.add_argument("--daemon", action="store_true", help="run only the local frpc auto-restart daemon")
+    parser.add_argument("--supervisor", action="store_true", help="supervise and restart the local frpc daemon")
     parser.add_argument("--check", action="store_true", help="validate config, SSH status, startup entry, and frpc config")
     parser.add_argument("--check-auto-port", action="store_true", help="validate remote port auto-allocation")
     parser.add_argument("--smoke-test", action="store_true", help="open the UI briefly, then close it automatically")
@@ -1839,6 +2104,9 @@ def main():
     config = load_config()
     if args.check or args.check_auto_port:
         raise SystemExit(run_check(config, check_auto_port=args.check_auto_port))
+    if args.supervisor:
+        run_supervisor(config)
+        return
     if args.daemon:
         run_daemon(config)
         return

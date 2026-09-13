@@ -34,8 +34,7 @@
   },
   "extra_proxies": [],
   "startup": {
-    "name": "FRP Windows UI Daemon"
+    "name": "FRP Windows frpc Daemon"
   },
-  "known_clients": [],
   "poll_seconds": 5
 }
