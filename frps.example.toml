@@ -3,9 +3,17 @@ bindPort = 7000
 auth.method = "token"
 auth.token = "YOUR_TOKEN"
 
+# Example only: replace this with the range allowed by this server's firewall.
+allowPorts = [
+  { start = 63380, end = 63390 }
+]
+
+log.to = "console"
+log.level = "info"
+
 # Optional: enable this for the Python UI client list.
 # Keep this port restricted by firewall or listen on 127.0.0.1 with an SSH tunnel.
-webServer.addr = "0.0.0.0"
-webServer.port = 7500
-webServer.user = "admin"
-webServer.password = "admin"
+# webServer.addr = "127.0.0.1"
+# webServer.port = 7500
+# webServer.user = "admin"
+# webServer.password = "CHANGE_THIS_PASSWORD"

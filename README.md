@@ -1,230 +1,309 @@
-# FRP RDP setup
+# FRP Windows RDP 一键部署包
 
-This repository installs `frpc` on Windows and exposes local RDP through an
-existing `frps` server.
+本仓库不重新实现 FRP。它使用
+[fatedier/frp](https://github.com/fatedier/frp) 官方二进制，为 Linux 公网服务器和
+Windows 远程桌面主机提供安装、配置、开机启动、更新与卸载脚本。
 
-Server ports:
-
-- `7000`: frp server control port
-- `63389`: Windows A RDP tunnel
-- `63390`: Windows B RDP tunnel
-
-## Server
-
-Create `/etc/frp/frps.toml` from `frps.example.toml`, then set a strong token:
-
-```toml
-bindPort = 7000
-
-auth.method = "token"
-auth.token = "YOUR_TOKEN"
+```text
+远程电脑 -> 公网服务器 frps:服务器允许端口 -> Windows frpc -> RDP:3389
 ```
 
-Run `frps` as a systemd service and open only the required ports in the server
-firewall or cloud security group.
+仓库不保存 `frps` 或 `frpc` 二进制。安装脚本只从官方 GitHub Release 下载，并使用
+官方发布的 `frp_sha256_checksums.txt` 校验 SHA-256。
 
-Useful server commands:
+## 版本策略
+
+Linux 和 Windows 默认读取 [frp-version.txt](frp-version.txt)，从而安装完全相同的
+FRP 版本。不要只更新一端。
+
+查看当前锁定版本：
+
+```powershell
+Get-Content .\frp-version.txt
+```
+
+## 前置条件
+
+- 一台具有公网 IP 的 Linux 服务器，使用 `systemd`，架构为 x86-64、ARM64、
+  ARMv7、RISC-V 64 或 LoongArch 64
+- Linux 服务器已安装 `curl`、`tar`、`sha256sum` 和 `systemctl`
+- Windows Pro、Enterprise 或其他能够接受 RDP 连接的版本
+- Windows 管理员权限和启用了密码的本地/微软账户
+- Windows 已安装 OpenSSH 客户端，并已配置到 Linux 服务器的 SSH 密钥或 Agent 登录
+- Linux 和 Windows 均能访问 GitHub Release
+- Linux 服务器提供 `ss` 命令（一般由 `iproute2` 软件包安装）
+
+Windows 家庭版通常只能作为远程桌面客户端，不能使用系统自带服务接受 RDP 登录。
+
+## 一键安装 frps（Linux）
+
+先把脚本和版本文件上传到公网服务器：
+
+```powershell
+ssh YOUR_SSH_USER@YOUR_FRP_SERVER "mkdir -p /tmp/frp-rdp"
+scp .\install-frps-linux.sh .\frp-version.txt YOUR_SSH_USER@YOUR_FRP_SERVER:/tmp/frp-rdp/
+```
+
+登录服务器并执行安装。脚本会以隐藏输入方式询问 Token：
 
 ```bash
-sudo systemctl status frps
-sudo journalctl -u frps -f
-sudo cat /etc/frp/frps.toml
+cd /tmp/frp-rdp
+sudo bash install-frps-linux.sh --allow-ports 63380-63390
 ```
 
-## Windows clients
+这里的 `63380-63390` 仅为示例。应替换为该服务器实际允许开放、并已配置到云安全组
+和 Linux 防火墙的端口范围。脚本会把范围写入 `/etc/frp/allowed-ports`，供 Windows
+安装器自动发现；该文件只包含端口范围，不包含 Token。
 
-Run PowerShell as Administrator.
+脚本将完成：
 
-Windows A:
+- 下载并校验官方 `frps`
+- 安装到 `/usr/local/bin/frps`
+- 写入 `/etc/frp/frps.toml`
+- 创建低权限系统用户 `frp`
+- 注册并启动 `frps.service`
+- 设置异常退出自动重启和开机启动
+
+非交互式部署可以传入 `--token`，但参数可能被 shell 历史或进程列表记录：
+
+```bash
+sudo bash install-frps-linux.sh --token 'YOUR_TOKEN' --allow-ports 63380-63390
+```
+
+可选 Dashboard 默认关闭。需要时建议仅监听回环地址，并通过 SSH 隧道访问：
+
+```bash
+sudo bash install-frps-linux.sh \
+  --allow-ports 63380-63390 \
+  --dashboard-password 'CHANGE_THIS_PASSWORD'
+```
+
+验证服务端：
+
+```bash
+/usr/local/bin/frps --version
+sudo systemctl status frps --no-pager
+sudo journalctl -u frps -n 100 --no-pager
+sudo /usr/local/bin/frps verify -c /etc/frp/frps.toml
+```
+
+## 一键安装 frpc（Windows）
+
+在 Windows 上下载或克隆本仓库，然后在仓库目录以管理员身份打开 PowerShell：
 
 ```powershell
 Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope Process
-.\install-frpc-service.ps1 -ClientName A -ServerAddr YOUR_FRP_SERVER -Token YOUR_TOKEN
+.\install-frpc-service.ps1 `
+  -ClientName A `
+  -ServerAddr YOUR_FRP_SERVER `
+  -SshUser YOUR_SSH_USER
 ```
 
-Windows B:
+脚本会以隐藏输入方式询问与 `frps` 相同的 Token，然后完成：
+
+- 下载并校验与服务端匹配的官方 `frpc.exe`
+- 安装到 `C:\Program Files\frp\frpc.exe`
+- 写入 `C:\Program Files\frp\frpc.toml`
+- 将配置权限限制为 SYSTEM 和本机管理员，保护其中的 Token
+- 通过 SSH 读取服务器实际 `allowPorts`，自动选择并验证第一个空闲公网端口
+- 启用 Windows 远程桌面和系统防火墙规则
+- 注册 SYSTEM 权限的开机计划任务
+- 设置异常退出后自动重启
+
+第二台 Windows 主机使用不同的名称和公网端口：
 
 ```powershell
-Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope Process
-.\install-frpc-service.ps1 -ClientName B -ServerAddr YOUR_FRP_SERVER -Token YOUR_TOKEN
+.\install-frpc-service.ps1 `
+  -ClientName B `
+  -ServerAddr YOUR_FRP_SERVER `
+  -SshUser YOUR_SSH_USER
 ```
 
-The script downloads `frpc` 0.71.0, writes `C:\Program Files\frp\frpc.toml`,
-enables Windows RDP, and installs a startup scheduled task named `FRP Client A`
-or `FRP Client B`.
-
-By default A uses remote port `63389` and B uses `63390`. You can also make the
-port explicit:
+SSH 使用非交互模式。密钥不在默认位置时传入 `-SshKey`；SSH 地址与 FRP 公网地址
+不同时传入 `-SshHost`：
 
 ```powershell
-.\install-frpc-service.ps1 -ClientName A -ServerAddr YOUR_FRP_SERVER -Token YOUR_TOKEN -RemotePort 63389 -LocalPort 3389
+.\install-frpc-service.ps1 `
+  -ClientName A `
+  -ServerAddr YOUR_FRP_SERVER `
+  -SshHost YOUR_SSH_HOST `
+  -SshUser YOUR_SSH_USER `
+  -SshKey "$env:USERPROFILE\.ssh\id_ed25519"
 ```
 
-After both clients are online:
-
-- A controls B with Remote Desktop: `YOUR_FRP_SERVER:63390`
-- B controls A with Remote Desktop: `YOUR_FRP_SERVER:63389`
-
-## Python UI
-
-Install Python 3 on Windows first, then run the UI from this repository.
-
-If `python` still opens the WindowsApps placeholder or returns nothing in
-PowerShell, run:
+只有在无法使用 SSH 自动查询时，才手动指定端口：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\setup-python-path.ps1 -SetExecutionPolicy
+.\install-frpc-service.ps1 `
+  -ClientName A `
+  -ServerAddr YOUR_FRP_SERVER `
+  -RemotePort 63380
 ```
 
-Open a new PowerShell window afterward and verify:
+旧服务器尚未生成 `/etc/frp/allowed-ports` 时，可以临时显式提供服务器范围：
 
 ```powershell
-python --version
+.\install-frpc-service.ps1 `
+  -ClientName A `
+  -ServerAddr YOUR_FRP_SERVER `
+  -SshUser YOUR_SSH_USER `
+  -RemotePortStart 63380 `
+  -RemotePortEnd 63390
 ```
 
-The Python UI provides a small Windows desktop manager for frp:
-
-- shows remote SSH user, hostname, public IP, and `frps` service status
-- starts or stops the remote `frps` systemd service over SSH
-- shows configured clients and dashboard-discovered TCP proxies
-- marks the local client separately from remote RDP clients
-- starts or stops local `frpc`
-- keeps local `frpc` running and restarts it after unexpected exits
-- can install or remove a per-user Windows logon startup entry for the local daemon
-- can generate a new token locally and upload it to the remote `frps.toml`
-
-Create a local config from the example:
+验证客户端：
 
 ```powershell
-Copy-Item .\frp-ui.config.example.json .\frp-ui.config.json
-notepad .\frp-ui.config.json
+& "C:\Program Files\frp\frpc.exe" --version
+& "C:\Program Files\frp\frpc.exe" verify -c "C:\Program Files\frp\frpc.toml"
+Get-ScheduledTask -TaskName "FRP Client A"
+Get-Process frpc
+Test-NetConnection YOUR_FRP_SERVER -Port 7000
 ```
 
-Install Python dependencies. The current UI uses only the standard library, so
-this command should finish without downloading third-party packages:
+从另一台电脑连接：
 
 ```powershell
-python -m pip install -r requirements.txt
+mstsc /v:YOUR_FRP_SERVER:ALLOCATED_PORT
 ```
 
-Then run:
+`ALLOCATED_PORT` 是安装脚本最后输出并写入 `frpc.toml` 的自动分配端口。
+
+## 更新 frps 和 frpc
+
+先在仓库目录查询官方最新 Release，并更新统一版本文件：
 
 ```powershell
-.\run-frp-ui.ps1
+.\set-frp-version.ps1
+Get-Content .\frp-version.txt
 ```
 
-For a non-GUI validation pass:
+也可以锁定指定版本：
 
 ```powershell
-.\run-frp-ui.ps1 -Check
+.\set-frp-version.ps1 -Version 0.71.0
 ```
 
-Run the standard-library regression tests with:
+更新顺序必须是服务端在前、客户端在后。
 
-```powershell
-python -m unittest -v
-```
+1. 将新版本文件和 Linux 脚本上传到服务器：
 
-The startup option creates a per-user Windows startup entry named
-`FRP Windows UI Daemon` that runs after sign-in without requiring administrator
-permissions:
+   ```powershell
+   scp .\install-frps-linux.sh .\frp-version.txt YOUR_SSH_USER@YOUR_FRP_SERVER:/tmp/frp-rdp/
+   ```
 
-```powershell
-pythonw .\frp_ui.py --daemon
-```
+2. 更新 `frps`，保留已有配置：
 
-If `python` points to `Microsoft\WindowsApps\python.exe`, use
-`run-frp-ui.ps1`; it searches common Python install locations and ignores the
-WindowsApps placeholder.
+   ```bash
+   cd /tmp/frp-rdp
+   sudo bash install-frps-linux.sh --update-only
+   ```
 
-The UI starts a separate single-instance daemon process, so closing the UI does
-not stop monitoring. The daemon writes `runtime\frpc-ui.toml`, starts
-`frpc.exe`, and restarts it if it exits unexpectedly. Its activity is recorded
-in `runtime\frp-daemon.log`. If `frpc.exe` is installed under
-`C:\Program Files\frp`, normal user permissions are enough because the daemon
-stores its own config and logs under `runtime`.
+   从旧版脚本首次迁移且服务器还没有 `/etc/frp/allowed-ports` 时，同时传入配置中
+   真实的允许范围，生成客户端发现所需的元数据：
 
-Disconnect normally needs no elevation. If an older `frpc.exe` was started by
-an administrator, service, or elevated task, Windows will request UAC approval
-once before the UI can stop that process. The UI reports success only after it
-confirms that the selected `frpc.exe` processes have exited.
+   ```bash
+   sudo bash install-frps-linux.sh --update-only --allow-ports ACTUAL_START-ACTUAL_END
+   ```
 
-The manager UI is also single-instance within the Windows login session. The
-Clients list shows only ports currently online on frps; local proxy names found
-in this machine's managed and legacy configs remain classified as `local` after
-disconnecting.
+3. 在每台 Windows 主机上以管理员身份更新 `frpc`，保留已有配置：
 
-The local client config must explicitly set `server_addr`, `server_port`, and
-`local_port`. Set `name` to `auto` when the same code is copied to multiple
-machines; the UI will derive a proxy name from the Windows hostname. For the RDP public port, either set `remote_port`
-explicitly or enable `auto_allocate_remote_port` with `remote_port_range`.
-The default Python UI config uses the shared client port pool `63380-63390`.
-Before each manual connect, the UI queries Mars over SSH, checks which ports in
-that range are already listening, and assigns the first free port in ascending
-order. Automatic reconnects reuse the assigned port unless `frpc` exits, in
-which case the next attempt queries the port pool again. After disconnecting,
-the next connect allocates again.
+   ```powershell
+   .\update-frpc.ps1
+   ```
 
-The UI treats local process state and tunnel state separately. If a local
-`frpc.exe` process exists but the assigned remote port is not listening on
-Mars, the local row is shown as running/starting instead of connected.
+4. 确认两端版本号完全相同：
 
-To list the real connected clients, enable the optional frps dashboard in
-`frps.example.toml` and set `frps_dashboard.enabled` to `true` in
-`frp-ui.config.json`. Keep the dashboard port restricted by firewall or expose
-it only through an SSH tunnel.
+   ```bash
+   /usr/local/bin/frps --version
+   ```
 
-Remote service start/stop requires the SSH user to be allowed to control the
-systemd service without an interactive password prompt. Passwordless SSH alone
-is enough for status checks, but not necessarily enough for `systemctl start`
-or `systemctl stop`. Either grant the user suitable polkit/systemd permission,
-or set `remote_server.use_sudo` to `true` and configure passwordless sudo for
-only the required frps commands.
+   ```powershell
+   & "C:\Program Files\frp\frpc.exe" --version
+   ```
 
-Token upload also requires write permission to `remote_server.frps_config_path`
-on the server. The UI backs up the remote config before replacing
-`auth.token`. Restart `frps` and reconnect `frpc` after uploading a new token.
-On a typical server where `/etc/frp/frps.toml` is owned by `root` with `600`
-permissions, the SSH user must either be `root` or have narrowly scoped
-passwordless sudo/polkit permissions for editing that file and restarting
-`frps`.
+更新脚本会先用新程序验证旧配置。Windows 会保留
+`C:\Program Files\frp\frpc.exe.bak`；Linux 初次安装覆盖配置时会保留带时间戳的
+`frps.toml.bak-*`。跨大版本更新前仍应阅读官方 Release Notes。
 
-## Uninstall
+## 特别注意事项
 
-Remove only the scheduled task:
+以下事项无法由通用脚本安全地自动完成：
+
+- **云安全组**：在阿里云等平台手动放行 TCP `7000` 和服务器实际允许的 RDP 端口
+  范围。建议将 RDP 端口的来源 IP 限制为可信地址。
+- **Linux 防火墙**：根据发行版使用 `ufw`、`firewalld` 或 `nftables` 放行相同端口。
+- **端口一致性**：`frps.toml` 的 `allowPorts`、云安全组和 Windows 客户端的
+  `remotePort` 必须一致；README 中的 `63380–63390` 只是示例。端口不能被其他程序
+  占用。
+- **连续端口池**：当前一键脚本管理一个连续的 `START-END` 范围。服务器使用多个不连续
+  范围或单独端口时，需要手工维护 `frps.toml` 并使用 `-RemotePort` 指定客户端端口。
+- **自动分配并发**：脚本会查询服务器实时监听端口，但两台新电脑在完全相同的时刻安装
+  仍可能选择同一端口。批量部署时应错开执行，或显式指定不同端口。
+- **离线端口保留**：FRP 服务端无法列出尚未连接的客户端配置。长期离线的旧客户端
+  所用端口可能被判断为空闲；需要为这类设备使用 `-RemotePort` 固定保留端口。
+- **SSH 登录**：自动分配使用 `BatchMode=yes`，因此要求密钥或 SSH Agent 登录；
+  只有密码登录时应先配置密钥，或使用 `-RemotePort` 手动指定。
+- **版本一致性**：始终使用同一份 `frp-version.txt`，并先更新 `frps`。不要让两端
+  长期运行不同版本。
+- **RDP 主机能力**：Windows 家庭版不能原生作为 RDP 主机；专业版也必须设置账户
+  密码，并允许该账户远程登录。
+- **公网风险**：RDP 公网端口会被扫描。使用强 Windows 密码、NLA、FRP Token，
+  并优先设置来源 IP 白名单。
+- **Token 保密**：不要把真实 Token 写入仓库、截图或聊天记录。Token 变更后必须
+  同时更新 `frps.toml` 和所有 `frpc.toml`。
+- **GitHub 网络**：无法访问 GitHub 时，需要手动从官方 Release 下载对应压缩包与
+  校验文件；不要使用来源不明的镜像二进制。
+- **防病毒误报**：部分安全软件可能隔离反向代理程序。只对白名单中的官方校验通过
+  文件放行。
+- **Dashboard**：不要把弱密码 Dashboard 直接暴露到公网。默认脚本不启用它。
+- **管理方式冲突**：计划任务和 Python UI 守护程序只能选择一种，否则可能启动两个
+  `frpc.exe` 进程。
+
+## 常用配置位置
+
+| 组件 | 程序 | 配置 | 日志 |
+|---|---|---|---|
+| Linux `frps` | `/usr/local/bin/frps` | `/etc/frp/frps.toml` | `journalctl -u frps` |
+| Windows `frpc` | `C:\Program Files\frp\frpc.exe` | `C:\Program Files\frp\frpc.toml` | `C:\Program Files\frp\frpc.log` |
+
+## 卸载 Windows 客户端
+
+只删除计划任务，保留程序和配置：
 
 ```powershell
 .\uninstall-frpc-service.ps1 -ClientName A
 ```
 
-Remove the scheduled task and `C:\Program Files\frp`:
+删除计划任务以及 `C:\Program Files\frp`：
 
 ```powershell
 .\uninstall-frpc-service.ps1 -ClientName A -RemoveFiles
 ```
 
-## Troubleshooting
+## 可选 Python 管理界面
+
+一键部署不依赖 Python UI。需要桌面状态查看、动态端口选择或 SSH 管理服务端时，才需
+使用 [frp_ui.py](frp_ui.py)。首次使用：
 
 ```powershell
-Get-ScheduledTask -TaskName "FRP Client A"
-Get-ScheduledTaskInfo -TaskName "FRP Client A"
-Start-ScheduledTask -TaskName "FRP Client A"
-Stop-ScheduledTask -TaskName "FRP Client A"
-Get-Content "C:\Program Files\frp\frpc.toml"
-Get-Content "C:\Program Files\frp\frpc.log" -Tail 100
-Test-NetConnection YOUR_FRP_SERVER -Port 7000
-mstsc /v:YOUR_FRP_SERVER:63389
-Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'FRP Windows UI Daemon'
+Copy-Item .\frp-ui.config.example.json .\frp-ui.config.json
+notepad .\frp-ui.config.json
+.\run-frp-ui.ps1
 ```
 
-## Security notes
+若由 UI 守护程序管理 `frpc`，先删除 `FRP Client A/B` 计划任务，但不要删除
+`C:\Program Files\frp`。UI 配置中的 `local_client.frpc_path` 应指向
+`C:\Program Files\frp\frpc.exe`。
 
-This setup exposes RDP tunnel ports on the server. Keep strong Windows passwords
-enabled, avoid using administrator accounts for daily RDP, and restrict
-`63389-63390` at the cloud firewall/security group if you know the allowed
-source IP addresses.
+运行检查和回归测试：
 
-Do not commit real `frpc.toml` files or installation logs. If a token was ever
-committed to a shared repository, rotate it on the server and reinstall the
-clients with the new token.
+```powershell
+.\run-frp-ui.ps1 -Check
+python -m unittest -v
+```
 
+## 上游项目
+
+- 源码与文档：[fatedier/frp](https://github.com/fatedier/frp)
+- 官方版本：[fatedier/frp Releases](https://github.com/fatedier/frp/releases)
