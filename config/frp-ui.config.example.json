@@ -32,6 +32,7 @@
     "auto_restart": true,
     "stop_all_frpc_on_disconnect": true
   },
+  "extra_proxies": [],
   "startup": {
     "name": "FRP Windows UI Daemon"
   },

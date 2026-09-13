@@ -308,26 +308,26 @@ def daemon_log(config, text):
 def resolve_path(value):
     path = Path(os.path.expandvars(value or ""))
     if not path.is_absolute():
-        path = APP_DIR / path
+        path = PROJECT_DIR / path
     return path
 
 
-def require_text(mapping, key):
+def require_text(mapping, key, section="local_client"):
     value = str(mapping.get(key, "")).strip()
     if not value or value.startswith("YOUR_"):
-        raise ValueError(f"local_client.{key} must be configured")
+        raise ValueError(f"{section}.{key} must be configured")
     return value
 
 
-def require_port(mapping, key):
+def require_port(mapping, key, section="local_client"):
     if key not in mapping:
-        raise ValueError(f"local_client.{key} must be configured")
+        raise ValueError(f"{section}.{key} must be configured")
     try:
         value = int(mapping[key])
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"local_client.{key} must be an integer") from exc
+        raise ValueError(f"{section}.{key} must be an integer") from exc
     if value < 1 or value > 65535:
-        raise ValueError(f"local_client.{key} must be between 1 and 65535")
+        raise ValueError(f"{section}.{key} must be between 1 and 65535")
     return value
 
 
@@ -371,6 +371,31 @@ def validated_local_client(config):
         "config_path": local.get("config_path", r".\runtime\frpc-ui.toml"),
         "log_path": local.get("log_path", r".\runtime\frpc-ui.log"),
     }
+
+
+def validated_extra_proxies(config):
+    proxies = config.get("extra_proxies", [])
+    if not isinstance(proxies, list):
+        raise ValueError("extra_proxies must be a list")
+
+    validated = []
+    for index, proxy in enumerate(proxies):
+        section = f"extra_proxies[{index}]"
+        if not isinstance(proxy, dict):
+            raise ValueError(f"{section} must be an object")
+        proxy_type = str(proxy.get("type", "tcp")).strip().lower()
+        if proxy_type != "tcp":
+            raise ValueError(f"{section}.type must be tcp")
+        validated.append(
+            {
+                "name": require_text(proxy, "name", section),
+                "type": proxy_type,
+                "local_ip": str(proxy.get("local_ip", "127.0.0.1")).strip() or "127.0.0.1",
+                "local_port": require_port(proxy, "local_port", section),
+                "remote_port": require_port(proxy, "remote_port", section),
+            }
+        )
+    return validated
 
 
 def parse_frpc_config(path):
@@ -741,6 +766,7 @@ class FrpcDaemon:
 
     def write_config(self):
         local = validated_local_client(self.config)
+        extra_proxies = validated_extra_proxies(self.config)
         if local["remote_port"] is None:
             raise ValueError("local_client.remote_port must be allocated before writing frpc config")
         config_path = resolve_path(local["config_path"])
@@ -768,6 +794,15 @@ remotePort = {local["remote_port"]}
 [proxies.annotations]
 hostname = "{socket.gethostname()}"
 client_id = "{local["name"]}"
+'''
+        for proxy in extra_proxies:
+            content += f'''
+[[proxies]]
+name = "{proxy["name"]}"
+type = "{proxy["type"]}"
+localIP = "{proxy["local_ip"]}"
+localPort = {proxy["local_port"]}
+remotePort = {proxy["remote_port"]}
 '''
         config_path.write_text(content, encoding="ascii")
         return config_path

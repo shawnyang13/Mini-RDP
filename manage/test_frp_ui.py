@@ -44,6 +44,12 @@ class CommandTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             frp_ui.save_config({"local_client": {"remote_port": 63380}})
 
+    def test_relative_paths_resolve_from_project_directory(self):
+        self.assertEqual(
+            frp_ui.resolve_path(r".\runtime\frpc-ui.toml"),
+            frp_ui.PROJECT_DIR / "runtime" / "frpc-ui.toml",
+        )
+
     @patch("frp_ui.subprocess.run")
     def test_none_output_is_treated_as_empty(self, run):
         run.return_value = Mock(returncode=1, stdout=None, stderr=None)
@@ -64,6 +70,59 @@ class CommandTests(unittest.TestCase):
 class DaemonMonitorTests(unittest.TestCase):
     def manager(self):
         return frp_ui.FrpcDaemon({}, lambda _: None, persist_allocations=False, run_monitor=False)
+
+    def test_write_config_includes_extra_tcp_proxy(self):
+        config = {
+            "local_client": {
+                "name": "jupitor-rdp",
+                "server_addr": "example.test",
+                "server_port": 7000,
+                "token": "secret",
+                "local_port": 3389,
+                "auto_allocate_remote_port": False,
+                "remote_port": 63380,
+                "frpc_path": sys.executable,
+                "config_path": ".\\runtime\\frpc-ui.toml",
+                "log_path": ".\\runtime\\frpc-ui.log",
+            },
+            "extra_proxies": [
+                {
+                    "name": "jupitor-wsl-ssh",
+                    "type": "tcp",
+                    "local_ip": "127.0.0.1",
+                    "local_port": 22,
+                    "remote_port": 6000,
+                }
+            ],
+        }
+        manager = frp_ui.FrpcDaemon(config, lambda _: None, persist_allocations=False, run_monitor=False)
+
+        with patch("frp_ui.resolve_path") as resolve:
+            config_path = Mock()
+            config_path.parent.mkdir = Mock()
+            config_path.write_text = Mock()
+            log_path = Mock()
+            log_path.parent.mkdir = Mock()
+            resolve.side_effect = [config_path, log_path]
+            manager.write_config()
+
+        content = config_path.write_text.call_args.args[0]
+        self.assertIn('name = "jupitor-wsl-ssh"', content)
+        self.assertIn("localPort = 22", content)
+        self.assertIn("remotePort = 6000", content)
+
+    def test_extra_proxy_validation_reports_its_json_path(self):
+        with self.assertRaisesRegex(ValueError, r"extra_proxies\[0\]\.remote_port"):
+            frp_ui.validated_extra_proxies(
+                {
+                    "extra_proxies": [
+                        {
+                            "name": "win-a-wsl-ssh",
+                            "local_port": 22,
+                        }
+                    ]
+                }
+            )
 
     def test_existing_frpc_is_adopted_without_duplicate_launch(self):
         manager = self.manager()

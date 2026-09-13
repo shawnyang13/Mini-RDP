@@ -313,6 +313,25 @@ Manager 从 `127.0.0.1:5000` 的 frps API 按 `clientID` 关联代理与客户�
 Windows WTS API 显示本机当前是否存在活动 RDP 会话，以及控制端计算机名、可识别的客户端
 地址和登录用户。
 
+`runtime/frpc-ui.toml` 是 Manager 在启动或重启 `frpc` 前生成的运行时文件，不应直接编辑。
+需要持久添加其他 TCP 代理时，在私有的 `config/frp-ui.config.json` 中配置
+`extra_proxies`：
+
+```json
+"extra_proxies": [
+  {
+    "name": "win-a-wsl-ssh",
+    "type": "tcp",
+    "local_ip": "127.0.0.1",
+    "local_port": 22,
+    "remote_port": 6000
+  }
+]
+```
+
+对应的远程端口还必须包含在服务端 `frps.toml` 的 `allowPorts` 中，并在云安全组和 Linux
+防火墙中放行。Windows `frpc` 使用 `127.0.0.1` 访问 WSL 服务时，WSL 必须保持运行。
+
 运行检查和回归测试：
 
 ```powershell

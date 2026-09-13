@@ -5,7 +5,8 @@ auth.token = "YOUR_TOKEN"
 
 # Example only: replace this with the range allowed by this server's firewall.
 allowPorts = [
-  { start = 63380, end = 63390 }
+  { start = 63380, end = 63390 },
+  { start = 6000, end = 6010 }
 ]
 
 log.to = "console"
