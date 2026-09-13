@@ -11,15 +11,23 @@ Windows 远程桌面主机提供安装、配置、开机启动、更新与卸载
 仓库不保存 `frps` 或 `frpc` 二进制。安装脚本只从官方 GitHub Release 下载，并使用
 官方发布的 `frp_sha256_checksums.txt` 校验 SHA-256。
 
+## 目录结构
+
+| 目录 | 用途 |
+|---|---|
+| `deploy/` | Linux/Windows 安装、更新、卸载和统一版本管理 |
+| `config/` | `frps`、`frpc` 与 Python UI 的示例及本地配置 |
+| `manage/` | Python 管理 UI、启动脚本、依赖和回归测试 |
+
 ## 版本策略
 
-Linux 和 Windows 默认读取 [frp-version.txt](frp-version.txt)，从而安装完全相同的
+Linux 和 Windows 默认读取 [frp-version.txt](deploy/frp-version.txt)，从而安装完全相同的
 FRP 版本。不要只更新一端。
 
 查看当前锁定版本：
 
 ```powershell
-Get-Content .\frp-version.txt
+Get-Content .\deploy\frp-version.txt
 ```
 
 ## 前置条件
@@ -41,7 +49,7 @@ Windows 家庭版通常只能作为远程桌面客户端，不能使用系统自
 
 ```powershell
 ssh YOUR_SSH_USER@YOUR_FRP_SERVER "mkdir -p /tmp/frp-rdp"
-scp .\install-frps-linux.sh .\frp-version.txt YOUR_SSH_USER@YOUR_FRP_SERVER:/tmp/frp-rdp/
+scp .\deploy\install-frps-linux.sh .\deploy\frp-version.txt YOUR_SSH_USER@YOUR_FRP_SERVER:/tmp/frp-rdp/
 ```
 
 登录服务器并执行安装。脚本会以隐藏输入方式询问 Token：
@@ -93,7 +101,7 @@ sudo /usr/local/bin/frps verify -c /etc/frp/frps.toml
 
 ```powershell
 Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope Process
-.\install-frpc-service.ps1 `
+.\deploy\install-frpc-service.ps1 `
   -ClientName A `
   -ServerAddr YOUR_FRP_SERVER `
   -SshUser YOUR_SSH_USER
@@ -113,7 +121,7 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope Process
 第二台 Windows 主机使用不同的名称和公网端口：
 
 ```powershell
-.\install-frpc-service.ps1 `
+.\deploy\install-frpc-service.ps1 `
   -ClientName B `
   -ServerAddr YOUR_FRP_SERVER `
   -SshUser YOUR_SSH_USER
@@ -123,7 +131,7 @@ SSH 使用非交互模式。密钥不在默认位置时传入 `-SshKey`；SSH �
 不同时传入 `-SshHost`：
 
 ```powershell
-.\install-frpc-service.ps1 `
+.\deploy\install-frpc-service.ps1 `
   -ClientName A `
   -ServerAddr YOUR_FRP_SERVER `
   -SshHost YOUR_SSH_HOST `
@@ -134,7 +142,7 @@ SSH 使用非交互模式。密钥不在默认位置时传入 `-SshKey`；SSH �
 只有在无法使用 SSH 自动查询时，才手动指定端口：
 
 ```powershell
-.\install-frpc-service.ps1 `
+.\deploy\install-frpc-service.ps1 `
   -ClientName A `
   -ServerAddr YOUR_FRP_SERVER `
   -RemotePort 63380
@@ -143,7 +151,7 @@ SSH 使用非交互模式。密钥不在默认位置时传入 `-SshKey`；SSH �
 旧服务器尚未生成 `/etc/frp/allowed-ports` 时，可以临时显式提供服务器范围：
 
 ```powershell
-.\install-frpc-service.ps1 `
+.\deploy\install-frpc-service.ps1 `
   -ClientName A `
   -ServerAddr YOUR_FRP_SERVER `
   -SshUser YOUR_SSH_USER `
@@ -174,14 +182,14 @@ mstsc /v:YOUR_FRP_SERVER:ALLOCATED_PORT
 先在仓库目录查询官方最新 Release，并更新统一版本文件：
 
 ```powershell
-.\set-frp-version.ps1
-Get-Content .\frp-version.txt
+.\deploy\set-frp-version.ps1
+Get-Content .\deploy\frp-version.txt
 ```
 
 也可以锁定指定版本：
 
 ```powershell
-.\set-frp-version.ps1 -Version 0.71.0
+.\deploy\set-frp-version.ps1 -Version 0.71.0
 ```
 
 更新顺序必须是服务端在前、客户端在后。
@@ -189,7 +197,7 @@ Get-Content .\frp-version.txt
 1. 将新版本文件和 Linux 脚本上传到服务器：
 
    ```powershell
-   scp .\install-frps-linux.sh .\frp-version.txt YOUR_SSH_USER@YOUR_FRP_SERVER:/tmp/frp-rdp/
+   scp .\deploy\install-frps-linux.sh .\deploy\frp-version.txt YOUR_SSH_USER@YOUR_FRP_SERVER:/tmp/frp-rdp/
    ```
 
 2. 更新 `frps`，保留已有配置：
@@ -209,7 +217,7 @@ Get-Content .\frp-version.txt
 3. 在每台 Windows 主机上以管理员身份更新 `frpc`，保留已有配置：
 
    ```powershell
-   .\update-frpc.ps1
+   .\deploy\update-frpc.ps1
    ```
 
 4. 确认两端版本号完全相同：
@@ -272,24 +280,25 @@ Get-Content .\frp-version.txt
 只删除计划任务，保留程序和配置：
 
 ```powershell
-.\uninstall-frpc-service.ps1 -ClientName A
+.\deploy\uninstall-frpc-service.ps1 -ClientName A
 ```
 
 删除计划任务以及 `C:\Program Files\frp`：
 
 ```powershell
-.\uninstall-frpc-service.ps1 -ClientName A -RemoveFiles
+.\deploy\uninstall-frpc-service.ps1 -ClientName A -RemoveFiles
 ```
 
 ## 可选 Python 管理界面
 
 一键部署不依赖 Python UI。需要桌面状态查看、动态端口选择或 SSH 管理服务端时，才需
-使用 [frp_ui.py](frp_ui.py)。首次使用：
+使用 [frp_ui.py](manage/frp_ui.py)。首次使用：
 
 ```powershell
-Copy-Item .\frp-ui.config.example.json .\frp-ui.config.json
-notepad .\frp-ui.config.json
-.\run-frp-ui.ps1
+Copy-Item .\config\frp-ui.config.example.json .\config\frp-ui.config.json
+notepad .\config\frp-ui.config.json
+python -m pip install -r .\manage\requirements.txt
+.\manage\run-frp-ui.ps1
 ```
 
 若由 UI 守护程序管理 `frpc`，先删除 `FRP Client A/B` 计划任务，但不要删除
@@ -299,8 +308,8 @@ notepad .\frp-ui.config.json
 运行检查和回归测试：
 
 ```powershell
-.\run-frp-ui.ps1 -Check
-python -m unittest -v
+.\manage\run-frp-ui.ps1 -Check
+python -m unittest discover -s .\manage -v
 ```
 
 ## 上游项目

@@ -1,12 +1,30 @@
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import frp_ui
 
 
 class CommandTests(unittest.TestCase):
+    def test_config_directory_takes_priority_with_legacy_fallback(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config_path = root / "config" / "frp-ui.config.json"
+            legacy_path = root / "frp-ui.config.json"
+            with (
+                patch.object(frp_ui, "CONFIG_PATH", config_path),
+                patch.object(frp_ui, "LEGACY_CONFIG_PATH", legacy_path),
+            ):
+                self.assertEqual(frp_ui.active_config_path(), config_path)
+                legacy_path.write_text("{}", encoding="utf-8")
+                self.assertEqual(frp_ui.active_config_path(), legacy_path)
+                config_path.parent.mkdir()
+                config_path.write_text("{}", encoding="utf-8")
+                self.assertEqual(frp_ui.active_config_path(), config_path)
+
     def test_incomplete_config_cannot_replace_private_config(self):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             frp_ui.save_config({"local_client": {"remote_port": 63380}})

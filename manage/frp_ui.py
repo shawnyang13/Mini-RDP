@@ -23,13 +23,24 @@ if os.name == "nt":
 
 
 APP_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = APP_DIR / "frp-ui.config.json"
-EXAMPLE_CONFIG_PATH = APP_DIR / "frp-ui.config.example.json"
+PROJECT_DIR = APP_DIR.parent
+CONFIG_PATH = PROJECT_DIR / "config" / "frp-ui.config.json"
+LEGACY_CONFIG_PATH = PROJECT_DIR / "frp-ui.config.json"
+EXAMPLE_CONFIG_PATH = PROJECT_DIR / "config" / "frp-ui.config.example.json"
 CONFIG_LOCK = threading.Lock()
 
 
+def active_config_path():
+    if CONFIG_PATH.exists():
+        return CONFIG_PATH
+    if LEGACY_CONFIG_PATH.exists():
+        return LEGACY_CONFIG_PATH
+    return CONFIG_PATH
+
+
 def load_config():
-    path = CONFIG_PATH if CONFIG_PATH.exists() else EXAMPLE_CONFIG_PATH
+    private_path = active_config_path()
+    path = private_path if private_path.exists() else EXAMPLE_CONFIG_PATH
     with path.open("r", encoding="utf-8-sig") as f:
         return json.load(f)
 
@@ -42,12 +53,14 @@ def save_config(config):
     if "ssh_host" not in remote or "server_addr" not in local or "token" not in local:
         raise ValueError("Refusing to save an incomplete FRP configuration.")
     content = json.dumps(config, indent=2) + "\n"
-    temp_name = f"{CONFIG_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    temp_path = CONFIG_PATH.with_name(temp_name)
+    config_path = active_config_path()
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_name = f"{config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    temp_path = config_path.with_name(temp_name)
     with CONFIG_LOCK:
         try:
             temp_path.write_text(content, encoding="utf-8")
-            os.replace(temp_path, CONFIG_PATH)
+            os.replace(temp_path, config_path)
         finally:
             try:
                 temp_path.unlink()
