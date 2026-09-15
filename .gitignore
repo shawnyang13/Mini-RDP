@@ -4,3 +4,6 @@ frp-ui.config.json
 runtime/
 __pycache__/
 *.lnk
+package/build/
+package/dist/
+package/*.spec

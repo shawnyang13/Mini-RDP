@@ -1,5 +1,23 @@
 # FRP Windows RDP 一键部署包
 
+## 打包 WFH.exe
+
+打包相关文件统一位于 `package` 目录。安装 PyInstaller 后运行：
+
+```powershell
+python -m pip install pyinstaller
+.\package\build-wfh.ps1
+```
+
+输出程序为 `package\dist\WFH.exe`。配置不会嵌入 EXE；将私有
+`frp-ui.config.json` 放在 EXE 同级目录即可。本机测试时可自动复制当前配置：
+
+```powershell
+.\package\build-wfh.ps1 -IncludeLocalConfig
+```
+
+应用图标为 `package\assets\wfh-app-logo.png`。
+
 本仓库不重新实现 FRP。它使用
 [fatedier/frp](https://github.com/fatedier/frp) 官方二进制，为 Linux 公网服务器和
 Windows 远程桌面主机提供安装、配置、开机启动、更新与卸载脚本。

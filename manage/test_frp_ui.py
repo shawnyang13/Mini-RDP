@@ -10,6 +10,12 @@ import frp_ui
 
 
 class CommandTests(unittest.TestCase):
+    def test_frozen_application_command_runs_the_exe_directly(self):
+        with patch("frp_ui.FROZEN", True), patch("frp_ui.sys.executable", r"C:\Apps\WFH.exe"):
+            command = frp_ui.application_command("--daemon")
+
+        self.assertEqual(command, [r"C:\Apps\WFH.exe", "--daemon"])
+
     def test_version_output_is_normalized(self):
         self.assertEqual(frp_ui.normalize_version("frpc version 0.71.0\n"), "0.71.0")
 

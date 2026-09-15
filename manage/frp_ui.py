@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from tkinter import BOTH, END, LEFT, RIGHT, TOP, X, Y, Button, Frame, Label, Listbox, Scrollbar, StringVar, TclError, Tk, Toplevel, messagebox
+from tkinter import BOTH, END, LEFT, RIGHT, TOP, X, Y, Button, Frame, Label, Listbox, PhotoImage, Scrollbar, StringVar, TclError, Tk, Toplevel, messagebox
 from tkinter import font as tkfont
 
 if os.name == "nt":
@@ -24,11 +24,14 @@ if os.name == "nt":
 
 
 APP_DIR = Path(__file__).resolve().parent
-PROJECT_DIR = APP_DIR.parent
+FROZEN = bool(getattr(sys, "frozen", False))
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR.parent))
+PROJECT_DIR = Path(sys.executable).resolve().parent if FROZEN else APP_DIR.parent
 CONFIG_PATH = PROJECT_DIR / "config" / "frp-ui.config.json"
 LEGACY_CONFIG_PATH = PROJECT_DIR / "frp-ui.config.json"
-EXAMPLE_CONFIG_PATH = PROJECT_DIR / "config" / "frp-ui.config.example.json"
-VERSION_FILE = PROJECT_DIR / "deploy" / "frp-version.txt"
+EXAMPLE_CONFIG_PATH = BUNDLE_DIR / "config" / "frp-ui.config.example.json"
+VERSION_FILE = BUNDLE_DIR / "deploy" / "frp-version.txt"
+ICON_PATH = (BUNDLE_DIR / "assets" / "wfh-app-logo.png") if FROZEN else (PROJECT_DIR / "package" / "assets" / "wfh-app-logo.png")
 CONFIG_LOCK = threading.Lock()
 
 
@@ -257,6 +260,12 @@ def format_rdp_session_status(sessions):
 def frp_daemon_processes():
     if os.name != "nt":
         return []
+    if FROZEN:
+        return [
+            item
+            for item in windows_processes_by_name(Path(sys.executable).name)
+            if "--daemon" in str(item.get("CommandLine") or "").lower()
+        ]
     script_path = str(Path(__file__).resolve()).lower()
     processes = windows_processes_by_name("python.exe") + windows_processes_by_name("pythonw.exe")
     return [
@@ -270,6 +279,12 @@ def frp_daemon_processes():
 def frp_supervisor_processes():
     if os.name != "nt":
         return []
+    if FROZEN:
+        return [
+            item
+            for item in windows_processes_by_name(Path(sys.executable).name)
+            if "--supervisor" in str(item.get("CommandLine") or "").lower()
+        ]
     script_path = str(Path(__file__).resolve()).lower()
     processes = windows_processes_by_name("python.exe") + windows_processes_by_name("pythonw.exe")
     return [
@@ -302,7 +317,7 @@ def activate_existing_ui():
         return
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.FindWindowW.restype = ctypes.c_void_p
-    window = user32.FindWindowW(None, "FRP Windows Manager")
+    window = user32.FindWindowW(None, "WFH")
     if window:
         user32.ShowWindow(window, 9)
         user32.SetForegroundWindow(window)
@@ -454,6 +469,12 @@ def pythonw_path():
     return str(executable)
 
 
+def application_command(mode):
+    if FROZEN:
+        return [str(Path(sys.executable).resolve()), mode]
+    return [pythonw_path(), str(Path(__file__).resolve()), mode]
+
+
 class StartupManager:
     RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
     DEFAULT_TASK_NAME = "FRP Windows frpc Daemon"
@@ -591,8 +612,9 @@ class StartupManager:
             return 1, "", "frpc daemon startup is only supported on Windows."
 
         name = self._powershell_quote(self.task_name())
-        executable = self._powershell_quote(pythonw_path())
-        arguments = self._powershell_quote(subprocess.list2cmdline([str(Path(__file__).resolve()), "--supervisor"]))
+        command = application_command("--supervisor")
+        executable = self._powershell_quote(command[0])
+        arguments = self._powershell_quote(subprocess.list2cmdline(command[1:]))
         working_directory = self._powershell_quote(str(PROJECT_DIR))
         legacy_names = ", ".join(self._powershell_quote(item) for item in self.LEGACY_NAMES if item != self.task_name())
         remove_legacy = ""
@@ -1013,13 +1035,12 @@ service = "{proxy["service"]}"
                     return
                 self.log(stderr or stdout or "Unable to start the frpc supervisor task; starting daemon directly.")
 
-            executable = pythonw_path()
             creationflags = 0
             if os.name == "nt":
                 creationflags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
             process = subprocess.Popen(
-                [executable, str(Path(__file__).resolve()), "--daemon"],
-                cwd=str(APP_DIR),
+                application_command("--daemon"),
+                cwd=str(PROJECT_DIR),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -1365,7 +1386,10 @@ class FrpUi:
         self.refresh_lock = threading.Lock()
         self.local_action_lock = threading.Lock()
 
-        root.title("FRP Windows Manager")
+        root.title("WFH")
+        if ICON_PATH.exists():
+            self.app_icon = PhotoImage(file=str(ICON_PATH))
+            root.iconphoto(True, self.app_icon)
         root.geometry("940x680")
         root.minsize(820, 600)
         root.configure(bg=self.COLORS["bg"])
@@ -2029,7 +2053,7 @@ def run_supervisor(config):
 
     try:
         start_wsl_services(config)
-        command = [pythonw_path(), str(Path(__file__).resolve()), "--daemon"]
+        command = application_command("--daemon")
         while True:
             process = subprocess.Popen(
                 command,
