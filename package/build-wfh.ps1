@@ -42,7 +42,9 @@ try {
         if (-not (Test-Path -LiteralPath $localConfig)) {
             throw "Local frp-ui.config.json was not found."
         }
-        Copy-Item -LiteralPath $localConfig -Destination $distPath -Force
+        $distConfigDir = Join-Path $distPath "config"
+        New-Item -ItemType Directory -Path $distConfigDir -Force | Out-Null
+        Copy-Item -LiteralPath $localConfig -Destination (Join-Path $distConfigDir "frp-ui.config.json") -Force
     }
 
     Write-Host "Built: $(Join-Path $distPath 'WFH.exe')"

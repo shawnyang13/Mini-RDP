@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from tkinter import BOTH, END, LEFT, RIGHT, TOP, X, Y, Button, Frame, Label, Listbox, PhotoImage, Scrollbar, StringVar, TclError, Tk, Toplevel, messagebox
+from tkinter import BOTH, END, LEFT, RIGHT, TOP, X, Y, Button, Frame, Label, Listbox, PhotoImage, Scrollbar, StringVar, TclError, Text, Tk, Toplevel, messagebox
 from tkinter import font as tkfont
 
 if os.name == "nt":
@@ -1376,10 +1376,13 @@ class FrpUi:
         self.frps_version_text = StringVar(value="frps: checking...")
         self.frpc_version_text = StringVar(value="frpc: checking...")
         self.update_text = StringVar(value="Update information: checking...")
+        self.config_path_text = StringVar(value=f"Editing: {active_config_path()}")
         self.local_tunnel_active = False
         self.local_status_refreshing = False
         self.version_refreshing = False
         self.settings_window = None
+        self.config_editor_window = None
+        self.config_editor_text = None
         self.tick_count = 0
         self.closed = False
         self.ui_queue = queue.Queue()
@@ -1518,10 +1521,12 @@ class FrpUi:
             self.settings_window.focus_force()
             return
 
+        self.config_path_text.set(f"Editing: {active_config_path()}")
+
         window = Toplevel(self.root)
         self.settings_window = window
         window.title("FRP Manager Settings")
-        window.geometry("580x650")
+        window.geometry("580x730")
         window.resizable(False, False)
         window.configure(bg=self.COLORS["bg"])
         window.transient(self.root)
@@ -1541,6 +1546,14 @@ class FrpUi:
             font=self.font_title,
         ).pack(side=LEFT)
         self._action_button(heading, "Close", self.close_settings, "secondary").pack(side=RIGHT)
+
+        config_card = self._card(shell, "Configuration file")
+        config_card.pack(fill=X, pady=(0, 12))
+        self._status_label(config_card, self.config_path_text).pack(fill=X, padx=14, pady=(0, 10))
+        config_actions = Frame(config_card, bg=self.COLORS["panel"])
+        config_actions.pack(fill=X, padx=14, pady=(0, 14))
+        self._action_button(config_actions, "Edit configuration", self.open_config_editor, "accent").pack(side=LEFT, padx=(0, 8))
+        self._action_button(config_actions, "Reload from disk", self.reload_config_file, "secondary").pack(side=LEFT)
 
         versions = self._card(shell, "Versions and updates")
         versions.pack(fill=X, pady=(0, 12))
@@ -1696,6 +1709,8 @@ class FrpUi:
 
     def close(self):
         self.closed = True
+        if self.config_editor_window is not None:
+            self.close_config_editor()
         if self.settings_window is not None:
             self.close_settings()
         self.root.destroy()
@@ -1886,6 +1901,110 @@ class FrpUi:
         else:
             self.log(stdout or f"Startup {action} completed.")
         self.update_startup_text_async()
+
+    def open_config_editor(self):
+        if self.config_editor_window is not None and self.config_editor_window.winfo_exists():
+            self.config_editor_window.deiconify()
+            self.config_editor_window.lift()
+            self.config_editor_window.focus_force()
+            return
+
+        path = active_config_path()
+        try:
+            text = path.read_text(encoding="utf-8-sig") if path.exists() else json.dumps(load_config(), indent=2) + "\n"
+        except OSError as exc:
+            messagebox.showerror("Configuration file", f"Could not read the configuration file: {exc}")
+            return
+
+        window = Toplevel(self.root)
+        self.config_editor_window = window
+        window.title(f"Edit {path.name}")
+        window.geometry("640x680")
+        window.configure(bg=self.COLORS["bg"])
+        window.transient(self.root)
+        window.protocol("WM_DELETE_WINDOW", self.close_config_editor)
+        window.bind("<Escape>", lambda _event: self.close_config_editor())
+
+        shell = Frame(window, bg=self.COLORS["bg"])
+        shell.pack(fill=BOTH, expand=True, padx=16, pady=14)
+
+        Label(
+            shell,
+            text=str(path),
+            bg=self.COLORS["bg"],
+            fg=self.COLORS["muted"],
+            font=self.font_small,
+            anchor="w",
+        ).pack(fill=X, pady=(0, 8))
+
+        text_frame = Frame(shell, bg=self.COLORS["panel"])
+        text_frame.pack(fill=BOTH, expand=True, pady=(0, 10))
+        scroll = Scrollbar(text_frame)
+        scroll.pack(side=RIGHT, fill=Y)
+        editor = Text(
+            text_frame,
+            wrap="none",
+            font=self.font_mono,
+            bg=self.COLORS["log_bg"],
+            fg=self.COLORS["log_fg"],
+            insertbackground=self.COLORS["text"],
+            yscrollcommand=scroll.set,
+            undo=True,
+        )
+        editor.pack(side=LEFT, fill=BOTH, expand=True)
+        scroll.config(command=editor.yview)
+        editor.insert("1.0", text)
+        self.config_editor_text = editor
+
+        actions = Frame(shell, bg=self.COLORS["bg"])
+        actions.pack(fill=X)
+        self._action_button(actions, "Save", self.save_config_editor, "accent").pack(side=LEFT, padx=(0, 8))
+        self._action_button(actions, "Cancel", self.close_config_editor, "secondary").pack(side=LEFT)
+
+        window.grab_set()
+
+    def close_config_editor(self):
+        window = self.config_editor_window
+        self.config_editor_window = None
+        self.config_editor_text = None
+        if window is not None and window.winfo_exists():
+            try:
+                window.grab_release()
+            except TclError:
+                pass
+            window.destroy()
+
+    def save_config_editor(self):
+        raw = self.config_editor_text.get("1.0", "end-1c")
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            messagebox.showerror("Configuration file", f"Invalid JSON: {exc}")
+            return
+        try:
+            save_config(parsed)
+        except ValueError as exc:
+            messagebox.showerror("Configuration file", str(exc))
+            return
+        self.config.clear()
+        self.config.update(parsed)
+        self.token_text.set(self.mask_token())
+        self.config_path_text.set(f"Editing: {active_config_path()}")
+        self.log("Saved configuration file.")
+        self.close_config_editor()
+        self.refresh_async()
+
+    def reload_config_file(self):
+        try:
+            fresh = load_config()
+        except (OSError, json.JSONDecodeError) as exc:
+            messagebox.showerror("Configuration file", f"Could not reload the configuration file: {exc}")
+            return
+        self.config.clear()
+        self.config.update(fresh)
+        self.token_text.set(self.mask_token())
+        self.log("Reloaded configuration from disk.")
+        self.refresh_async()
 
     def mask_token(self):
         token = self.config.get("local_client", {}).get("token", "")
