@@ -30,7 +30,7 @@
     "log_path": ".\\runtime\\frpc-ui.log",
     "daemon_log_path": ".\\runtime\\frp-daemon.log",
     "auto_restart": true,
-    "stop_all_frpc_on_disconnect": true
+    "stop_all_frpc_on_disconnect": false
   },
   "extra_proxies": [],
   "startup": {

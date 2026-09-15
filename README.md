@@ -365,6 +365,15 @@ Windows WTS API 显示本机当前是否存在活动 RDP 会话，以及控制�
 python -m unittest discover -s .\manage -v
 ```
 
+### Manager 实例隔离与运行状态
+
+- Manager 根据 `frpc_path` 与 `config_path` 识别自己的 frpc 实例。其他实例不会阻止本实例启动，也不会被当作本实例正在运行。
+- 默认断开只停止本实例。旧配置若包含 `"stop_all_frpc_on_disconnect": true`，仍会停止所有 frpc；建议改为 `false`。
+- 在线判断要求 Dashboard 返回的代理名称、远程端口和在线状态一致。Dashboard 禁用或不可用时，仅显示进程运行状态，不据此确认代理在线；代理在线也不代表 RDP 登录已验证。
+- 自动分配端口保存在生成的 TOML 旁边，例如 `runtime/frpc-ui.state.json`，不再回写用户 JSON 配置。状态按服务器地址、服务器端口和代理名称匹配，并检查端口是否在当前范围内。
+- 生成的 TOML 使用 UTF-8，支持中文路径及字符串转义；配置和状态文件均通过临时文件替换，避免读取到写入一半的内容。
+- 回归测试中的 TOML 解析检查需要 Python 3.11 或更高版本。
+
 ## 上游项目
 
 - 源码与文档：[fatedier/frp](https://github.com/fatedier/frp)

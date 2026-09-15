@@ -1,7 +1,9 @@
+import json
 import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
@@ -50,6 +52,16 @@ class CommandTests(unittest.TestCase):
     def test_incomplete_config_cannot_replace_private_config(self):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             frp_ui.save_config({"local_client": {"remote_port": 63380}})
+
+    def test_failed_atomic_replace_preserves_original_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.toml"
+            path.write_text("original", encoding="utf-8")
+            with patch("frp_ui.os.replace", side_effect=PermissionError("locked")):
+                with self.assertRaises(PermissionError):
+                    frp_ui.atomic_write_text(path, "replacement")
+            self.assertEqual(path.read_text(encoding="utf-8"), "original")
+            self.assertEqual(list(Path(directory).iterdir()), [path])
 
     def test_relative_paths_resolve_from_project_directory(self):
         self.assertEqual(
@@ -228,16 +240,15 @@ class DaemonMonitorTests(unittest.TestCase):
         }
         manager = frp_ui.FrpcDaemon(config, lambda _: None, persist_allocations=False, run_monitor=False)
 
-        with patch("frp_ui.resolve_path") as resolve:
+        with patch("frp_ui.resolve_path") as resolve, patch("frp_ui.atomic_write_text") as write:
             config_path = Mock()
             config_path.parent.mkdir = Mock()
-            config_path.write_text = Mock()
             log_path = Mock()
             log_path.parent.mkdir = Mock()
             resolve.side_effect = [config_path, log_path]
             manager.write_config()
 
-        content = config_path.write_text.call_args.args[0]
+        content = write.call_args.args[1]
         self.assertIn('name = "jupitor-wsl-ssh"', content)
         self.assertIn("localPort = 22", content)
         self.assertIn("remotePort = 6000", content)
@@ -259,7 +270,7 @@ class DaemonMonitorTests(unittest.TestCase):
     def test_existing_frpc_is_adopted_without_duplicate_launch(self):
         manager = self.manager()
         manager.enabled = True
-        manager.process_snapshot = Mock(return_value=[{"ProcessId": 42, "CommandLine": "frpc.exe"}])
+        manager.process_snapshot = Mock(return_value=[self.owned_process(manager)])
         manager._launch = Mock()
 
         manager._monitor_once()
@@ -312,10 +323,85 @@ class DaemonMonitorTests(unittest.TestCase):
     def test_process_snapshot_can_be_reused(self):
         manager = self.manager()
         manager.process_snapshot = Mock(side_effect=AssertionError("unexpected process scan"))
-        processes = [{"ProcessId": 42, "CommandLine": "frpc.exe"}]
+        processes = [self.owned_process(manager)]
 
         self.assertTrue(manager.is_running(processes))
         manager.process_snapshot.assert_not_called()
+
+    def owned_process(self, manager):
+        return {"ProcessId": 42, "ExecutablePath": r"C:\Program Files\frp\frpc.exe",
+                "CommandLine": f'frpc.exe -c "{manager.config_path()}"'}
+
+    def test_other_instance_does_not_prevent_launch_or_report_running(self):
+        manager = self.manager()
+        other = self.owned_process(manager)
+        manager.process_snapshot = Mock(return_value=[other])
+        manager.enabled = True
+        manager._launch = Mock(return_value=None)
+        # An exact config argument is required; a different path is unrelated.
+        other["CommandLine"] = f'frpc.exe -c "{manager.config_path()}.other"'
+        self.assertFalse(manager.is_running())
+        manager._monitor_once()
+        manager._launch.assert_called_once()
+
+    def test_disconnect_only_terminates_owned_instance(self):
+        manager = self.manager()
+        owned = self.owned_process(manager)
+        other = dict(owned, ProcessId=99, ExecutablePath=r"C:\Other\frpc.exe")
+        manager.stop_background_daemon = Mock(return_value=[])
+        manager.process_snapshot = Mock(side_effect=[[owned, other], [other]])
+        manager.terminate_pid = Mock(return_value="")
+        self.assertEqual(manager.stop(), (True, ""))
+        manager.terminate_pid.assert_called_once_with(42, allow_elevation=True)
+
+    def test_missing_executable_metadata_is_not_owned(self):
+        manager = self.manager()
+        process = self.owned_process(manager)
+        process.pop("ExecutablePath")
+        self.assertEqual(manager.managed_pids([process]), [])
+
+    def test_config_strings_round_trip_through_toml(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "中文目录"
+            config = self.valid_config(root)
+            config["local_client"]["name"] = '中文"代理\\名称'
+            config["local_client"]["token"] = '引号"反斜杠\\换行\n\t\x7f😀'
+            manager = frp_ui.FrpcDaemon(config, lambda _: None, run_monitor=False)
+            path = manager.write_config()
+            parsed = tomllib.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["auth"]["token"], config["local_client"]["token"])
+            self.assertEqual(parsed["log"]["to"], str(root / "client.log"))
+            self.assertEqual(frp_ui.parse_frpc_config(path)["name"], config["local_client"]["name"])
+            self.assertFalse(list(root.glob("*.tmp")))
+
+    def valid_config(self, root):
+        return {"remote_server": {"ssh_host": "example.test"}, "local_client": {
+            "name": "test-rdp", "server_addr": "example.test", "server_port": 7000,
+            "token": "secret", "local_port": 3389, "remote_port": 63380,
+            "remote_port_range": [63380, 63390], "auto_allocate_remote_port": True,
+            "config_path": str(root / "client.toml"), "log_path": str(root / "client.log")}}
+
+    @patch("frp_ui.RemoteServer.used_ports", return_value={63380})
+    def test_allocation_does_not_overwrite_new_user_settings(self, _used):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = self.valid_config(root)
+            private = root / "private.json"
+            with patch("frp_ui.active_config_path", return_value=private):
+                frp_ui.save_config(config)
+                manager = frp_ui.FrpcDaemon(config, lambda _: None, run_monitor=False)
+                edited = json.loads(private.read_text(encoding="utf-8"))
+                edited["local_client"]["token"] = "new-token"
+                frp_ui.save_config(edited)
+                self.assertEqual(manager.allocate_remote_port(), 63381)
+                self.assertEqual(json.loads(private.read_text(encoding="utf-8")), edited)
+                restored = frp_ui.FrpcDaemon(edited, lambda _: None, run_monitor=False)
+                restored.restore_allocation()
+                self.assertEqual(edited["local_client"]["remote_port"], 63381)
+                edited["local_client"]["server_addr"] = "different.test"
+                edited["local_client"]["remote_port"] = None
+                restored.restore_allocation()
+                self.assertIsNone(edited["local_client"]["remote_port"])
 
     @patch("frp_ui.run_command")
     def test_process_stop_succeeds_without_elevation(self, run):
@@ -402,6 +488,26 @@ class DaemonMonitorTests(unittest.TestCase):
 
 
 class ClientInventoryTests(unittest.TestCase):
+    def test_online_requires_matching_name_port_and_status(self):
+        for client in (
+            {"name": "other-rdp", "remote_port": 63380, "status": "online"},
+            {"name": "mine-rdp", "remote_port": 63381, "status": "online"},
+            {"name": "mine-rdp", "remote_port": 63380, "status": "offline"},
+            {"name": "mine-rdp", "remote_port": None, "status": "online"},
+        ):
+            with self.subTest(client=client):
+                self.assertFalse(frp_ui.proxy_is_online([client], "mine-rdp", 63380))
+        self.assertTrue(frp_ui.proxy_is_online([
+            {"name": "mine-rdp", "remote_port": "63380", "status": "online"}
+        ], "mine-rdp", 63380))
+
+    def test_dashboard_list_response_is_supported(self):
+        inventory = frp_ui.ClientInventory({"frps_dashboard": {"enabled": True}})
+        inventory.dashboard_request = Mock(side_effect=[[], [
+            {"name": "mine-rdp", "remote_port": 63380, "status": "online"}
+        ]])
+        self.assertTrue(frp_ui.proxy_is_online(inventory.clients(), "mine-rdp", 63380))
+
     def setUp(self):
         self.inventory = frp_ui.ClientInventory(
             {

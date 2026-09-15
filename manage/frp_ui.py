@@ -84,6 +84,10 @@ def save_config(config):
         raise ValueError("Refusing to save an incomplete FRP configuration.")
     content = json.dumps(config, indent=2) + "\n"
     config_path = active_config_path()
+    atomic_write_text(config_path, content)
+
+
+def atomic_write_text(config_path, content):
     config_path.parent.mkdir(parents=True, exist_ok=True)
     temp_name = f"{config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     temp_path = config_path.with_name(temp_name)
@@ -96,6 +100,22 @@ def save_config(config):
                 temp_path.unlink()
             except OSError:
                 pass
+
+
+def toml_string(value):
+    return json.dumps(str(value), ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def proxy_is_online(clients, name, port):
+    for client in clients:
+        try:
+            same_port = int(client.get("remote_port")) == int(port)
+        except (TypeError, ValueError):
+            continue
+        if (client.get("name") == name and same_port
+                and str(client.get("status", "")).lower() in {"online", "running", "active"}):
+            return True
+    return False
 
 
 def run_command(args, timeout=10):
@@ -129,7 +149,7 @@ def windows_processes_by_name(name):
         return []
     ps = (
         f"Get-CimInstance Win32_Process -Filter \"name = '{name}'\" | "
-        "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
+        "Select-Object ProcessId,CommandLine,ExecutablePath | ConvertTo-Json -Compress"
     )
     code, stdout, _ = run_command(["powershell", "-NoProfile", "-Command", ps], timeout=8)
     if code or not stdout:
@@ -443,11 +463,11 @@ def validated_extra_proxies(config):
 def parse_frpc_config(path):
     result = {}
     try:
-        text = Path(path).read_text(errors="ignore")
+        text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return result
     patterns = {
-        "name": r'(?m)^\s*name\s*=\s*"([^"]+)"',
+        "name": r'(?m)^\s*name\s*=\s*("(?:\\.|[^"\\])*")',
         "server_port": r"(?m)^\s*serverPort\s*=\s*(\d+)",
         "local_port": r"(?m)^\s*localPort\s*=\s*(\d+)",
         "remote_port": r"(?m)^\s*remotePort\s*=\s*(\d+)",
@@ -456,7 +476,10 @@ def parse_frpc_config(path):
         match = re.search(pattern, text)
         if match:
             value = match.group(1)
-            result[key] = int(value) if key.endswith("_port") else value
+            try:
+                result[key] = int(value) if key.endswith("_port") else json.loads(value)
+            except ValueError:
+                pass
     return result
 
 
@@ -824,11 +847,16 @@ class FrpcDaemon:
             return []
         if processes is None:
             processes = self.process_snapshot()
-        config_path = str(self.config_path()).lower()
+        config_path = os.path.normcase(str(self.config_path().resolve()))
+        executable = resolve_path(self.config.get("local_client", {}).get("frpc_path", r"C:\Program Files\frp\frpc.exe"))
         matches = []
         for item in processes:
-            command_line = str(item.get("CommandLine") or "").lower()
-            if config_path in command_line:
+            command_line = str(item.get("CommandLine") or "")
+            match = re.search(r'(?:^|\s)(?:-c|--config)(?:\s+|=)(?:"([^"]+)"|(\S+))', command_line)
+            image_path = item.get("ExecutablePath")
+            if (match and image_path
+                    and os.path.normcase(str(Path(image_path).resolve())) == os.path.normcase(str(executable.resolve()))
+                    and os.path.normcase(str(resolve_path(match.group(1) or match.group(2)).resolve())) == config_path):
                 matches.append(item)
         return matches
 
@@ -843,23 +871,7 @@ class FrpcDaemon:
     def active_config_paths(self, processes=None):
         if processes is None:
             processes = self.process_snapshot()
-        paths = []
-        for item in processes:
-            command_line = str(item.get("CommandLine") or "")
-            match = re.search(r'(?:^|\s)-c\s+"?([^"]+?\.toml)"?(?:\s|$)', command_line)
-            if match:
-                paths.append(resolve_path(match.group(1)))
-        default_config = Path(r"C:\Program Files\frp\frpc.toml")
-        if self.all_frpc_pids(processes) and default_config.exists():
-            paths.append(default_config)
-        unique = []
-        seen = set()
-        for path in paths:
-            key = str(path).lower()
-            if key not in seen:
-                seen.add(key)
-                unique.append(path)
-        return unique
+        return [self.config_path()] if self.managed_processes(processes) else []
 
     def active_profile(self, processes=None):
         profiles = []
@@ -917,15 +929,37 @@ class FrpcDaemon:
             raise RuntimeError(f"no free remote port in {start}-{end}; used={sorted(used)} blocked={sorted(self.blocked_ports)}")
         self.config.setdefault("local_client", {})["remote_port"] = port
         if self.persist_allocations:
-            save_config(self.config)
+            self.save_allocation(port)
         self.log(f"Allocated remote port {port}; used ports: {', '.join(map(str, sorted(used))) or 'none'}.")
         return port
 
     def is_remote_port_active(self, port):
         try:
-            return int(port) in RemoteServer(self.config).used_ports(int(port), int(port))
-        except (RuntimeError, ValueError):
+            return proxy_is_online(ClientInventory(self.config).clients(),
+                                   validated_local_client(self.config)["name"], port)
+        except (RuntimeError, ValueError, OSError):
             return False
+
+    def save_allocation(self, port):
+        local = validated_local_client(self.config)
+        state = {"name": local["name"], "server_addr": local["server_addr"],
+                 "server_port": local["server_port"], "remote_port": port}
+        atomic_write_text(self.config_path().with_suffix(".state.json"), json.dumps(state))
+
+    def restore_allocation(self):
+        local = validated_local_client(self.config)
+        if not local["auto_allocate_remote_port"]:
+            return
+        try:
+            state = json.loads(self.config_path().with_suffix(".state.json").read_text(encoding="utf-8"))
+            if not isinstance(state, dict) or any(state.get(key) != local[key] for key in ("name", "server_addr", "server_port")):
+                return
+            port = optional_port(state, "remote_port")
+            start, end = local["remote_port_range"]
+            if port is None or start <= port <= end:
+                self.config["local_client"]["remote_port"] = port
+        except (OSError, ValueError, TypeError):
+            pass
 
     def log_lines(self):
         log_path = resolve_path(self.config.get("local_client", {}).get("log_path", r".\runtime\frpc-ui.log"))
@@ -957,41 +991,40 @@ class FrpcDaemon:
         log_path = resolve_path(local["log_path"])
         config_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        toml_log_path = str(log_path).replace("\\", "\\\\")
-        content = f'''serverAddr = "{local["server_addr"]}"
+        content = f'''serverAddr = {toml_string(local["server_addr"])}
 serverPort = {local["server_port"]}
 
 auth.method = "token"
-auth.token = "{local["token"]}"
+auth.token = {toml_string(local["token"])}
 
-log.to = "{toml_log_path}"
+log.to = {toml_string(log_path)}
 log.level = "info"
 log.maxDays = 7
 
 [[proxies]]
-name = "{local["name"]}"
+name = {toml_string(local["name"])}
 type = "tcp"
 localIP = "127.0.0.1"
 localPort = {local["local_port"]}
 remotePort = {local["remote_port"]}
 
 [proxies.annotations]
-hostname = "{socket.gethostname()}"
-client_id = "{local["name"]}"
+hostname = {toml_string(socket.gethostname())}
+client_id = {toml_string(local["name"])}
 '''
         for proxy in extra_proxies:
             content += f'''
 [[proxies]]
-name = "{proxy["name"]}"
-type = "{proxy["type"]}"
-localIP = "{proxy["local_ip"]}"
+name = {toml_string(proxy["name"])}
+type = {toml_string(proxy["type"])}
+localIP = {toml_string(proxy["local_ip"])}
 localPort = {proxy["local_port"]}
 remotePort = {proxy["remote_port"]}
 
 [proxies.annotations]
-service = "{proxy["service"]}"
+service = {toml_string(proxy["service"])}
 '''
-        config_path.write_text(content, encoding="ascii")
+        atomic_write_text(config_path, content)
         return config_path
 
     def start(self):
@@ -1101,7 +1134,7 @@ service = "{proxy["service"]}"
             self.process = None
         self.stop_process(process)
         current_pid = os.getpid()
-        stop_all = bool(self.config.get("local_client", {}).get("stop_all_frpc_on_disconnect", True))
+        stop_all = bool(self.config.get("local_client", {}).get("stop_all_frpc_on_disconnect", False))
         processes = self.process_snapshot()
         pids = self.all_frpc_pids(processes) if stop_all else self.managed_pids(processes)
         for pid in pids:
@@ -1127,14 +1160,15 @@ service = "{proxy["service"]}"
         auto_allocate = bool(self.config.get("local_client", {}).get("auto_allocate_remote_port", False))
         if auto_allocate:
             self.config.setdefault("local_client", {})["remote_port"] = None
-            save_config(self.config)
+            if self.persist_allocations:
+                self.save_allocation(None)
         self.log("Local frpc stopped.")
         return True, ""
 
     def is_running(self, processes=None):
         with self.lock:
             own_process_running = self.process is not None and self.process.poll() is None
-        return own_process_running or bool(self.all_frpc_pids(processes))
+        return own_process_running or bool(self.managed_pids(processes))
 
     def is_managed_running(self, processes=None):
         with self.lock:
@@ -1149,6 +1183,8 @@ service = "{proxy["service"]}"
                 self.log(f"Unable to reload config: {exc}")
                 return None
         try:
+            if self.run_monitor:
+                self.restore_allocation()
             local = validated_local_client(self.config)
         except ValueError as exc:
             self.log(f"Invalid local client config: {exc}")
@@ -1174,11 +1210,11 @@ service = "{proxy["service"]}"
             self.log(f"frpc.exe not found: {frpc_path}")
             return None
 
-        config_path = self.write_config()
         existing = self.managed_pids()
         if existing:
             self.log(f"frpc already running for this config: pid {', '.join(map(str, existing))}.")
             return None
+        config_path = self.write_config()
         startupinfo = None
         if os.name == "nt":
             startupinfo = subprocess.STARTUPINFO()
@@ -1196,7 +1232,7 @@ service = "{proxy["service"]}"
             if process.poll() is not None:
                 break
             if self.is_remote_port_active(local["remote_port"]):
-                self.log(f"Remote port {local['remote_port']} is active.")
+                self.log(f"Proxy {local['name']} is online on remote port {local['remote_port']}.")
                 return process
             time.sleep(1)
         tail = self.log_tail(after=log_start)
@@ -1228,12 +1264,13 @@ service = "{proxy["service"]}"
                 self.log(f"frpc exited with code {process.returncode}; restarting.")
                 if self.config.get("local_client", {}).get("auto_allocate_remote_port", False):
                     self.config.setdefault("local_client", {})["remote_port"] = None
+                    self.allocate_on_next_launch = True
                 with self.lock:
                     self.process = None
                 process = None
 
             processes = self.process_snapshot()
-            if process is None and not self.all_frpc_pids(processes):
+            if process is None and not self.managed_pids(processes):
                 new_process = self._launch()
                 with self.lock:
                     self.process = new_process
@@ -1297,7 +1334,7 @@ class ClientInventory:
                 payload = self.dashboard_request(endpoint)
             except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
                 continue
-            proxies = payload.get("proxies", payload if isinstance(payload, list) else [])
+            proxies = payload if isinstance(payload, list) else payload.get("proxies", [])
             for item in proxies:
                 conf = item.get("conf") if isinstance(item.get("conf"), dict) else {}
                 annotations = item.get("annotations") if isinstance(item.get("annotations"), dict) else {}
@@ -1305,7 +1342,7 @@ class ClientInventory:
                     annotations = conf["annotations"]
                 name = item.get("name") or item.get("proxy_name") or conf.get("name")
                 remote_port = item.get("remote_port") or conf.get("remotePort")
-                status = item.get("status") or item.get("phase") or "online"
+                status = item.get("status") or item.get("phase") or "unknown"
                 if name:
                     client = {
                         "name": name,
@@ -1793,17 +1830,8 @@ class FrpUi:
             processes = self.daemon.process_snapshot()
             profile = self.daemon.active_profile(processes)
             local_running = self.daemon.is_running(processes)
-            try:
-                start, end = require_port_range(self.config.get("local_client", {}), "remote_port_range")
-                active_ports = self.remote.used_ports(start, end)
-            except (RuntimeError, TypeError, ValueError) as exc:
-                active_ports = set()
-                self.log(f"Remote client status unavailable: {exc}")
             clients = self.inventory.clients()
-            try:
-                local_active = int(profile.get("remote_port")) in active_ports
-            except (TypeError, ValueError):
-                local_active = False
+            local_active = local_running and proxy_is_online(clients, profile.get("name"), profile.get("remote_port"))
             self.post_ui(lambda: self.set_clients(clients, local_active, profile, local_running))
         finally:
             self.refresh_lock.release()
