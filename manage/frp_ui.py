@@ -1355,7 +1355,6 @@ class FrpUi:
         self.frps_version_text = StringVar(value="frps: checking...")
         self.frpc_version_text = StringVar(value="frpc: checking...")
         self.update_text = StringVar(value="Update information: checking...")
-        self.frps_active = False
         self.local_tunnel_active = False
         self.local_status_refreshing = False
         self.version_refreshing = False
@@ -1403,10 +1402,10 @@ class FrpUi:
 
         actions = Frame(shell, bg=self.COLORS["bg"])
         actions.pack(side=TOP, fill=X, pady=(0, 12))
-        self.frps_switch_button = self._action_button(actions, "Restart", self.toggle_frps, "success")
-        self.frps_switch_button.pack(side=LEFT, padx=(0, 8))
-        self.frpc_switch_button = self._action_button(actions, "Reconnect", self.toggle_local, "success")
-        self.frpc_switch_button.pack(side=RIGHT, padx=(8, 0))
+        self._action_button(actions, "Stop", self.stop_frps, "danger").pack(side=LEFT, padx=(0, 8))
+        self._action_button(actions, "Restart", self.restart_frps, "success").pack(side=LEFT, padx=(0, 8))
+        self._action_button(actions, "Reconnect", self.reconnect_local, "success").pack(side=RIGHT, padx=(8, 0))
+        self._action_button(actions, "Disconnect", self.disconnect_local, "danger").pack(side=RIGHT, padx=(8, 0))
 
         status_grid = Frame(shell, bg=self.COLORS["bg"])
         status_grid.pack(side=TOP, fill=X, pady=(0, 12))
@@ -1671,13 +1670,6 @@ class FrpUi:
         button.bind("<Leave>", lambda _event: button.configure(bg=bg))
         return button
 
-    def _configure_action_button(self, button, text, variant):
-        bg = self.COLORS.get(variant, self.COLORS["secondary"])
-        hover = self.COLORS.get(f"{variant}_hover", bg)
-        button.configure(text=text, bg=bg, activebackground=hover)
-        button.bind("<Enter>", lambda _event: button.configure(bg=hover))
-        button.bind("<Leave>", lambda _event: button.configure(bg=bg))
-
     def close(self):
         self.closed = True
         if self.settings_window is not None:
@@ -1751,8 +1743,6 @@ class FrpUi:
                 f"IP: {status.get('public_ip') or '-'}    "
                 f"frps: {status.get('service') or 'unknown'}"
             )
-            frps_active = status.get("service") == "active"
-            self.post_ui(lambda active=frps_active: self.set_frps_switch(active))
             if status.get("error"):
                 self.log(status["error"])
             self.post_ui(lambda: self.server_text.set(line))
@@ -1781,7 +1771,6 @@ class FrpUi:
 
     def set_clients(self, clients, local_active, profile, local_running):
         self.local_tunnel_active = local_active
-        self.set_frpc_switch(local_running)
         self.client_list.delete(0, END)
         active_name = profile.get("name")
         if local_running and active_name:
@@ -1825,18 +1814,11 @@ class FrpUi:
         for _, row in sorted(rows, key=lambda item: item[0]):
             self.client_list.insert(END, row)
 
-    def set_frps_switch(self, active):
-        self.frps_active = active
-        text, variant = ("Stop", "danger") if active else ("Restart", "success")
-        self._configure_action_button(self.frps_switch_button, text, variant)
+    def stop_frps(self):
+        threading.Thread(target=self._service_action, args=("stop",), daemon=True).start()
 
-    def set_frpc_switch(self, running):
-        text, variant = ("Disconnect", "danger") if running else ("Reconnect", "success")
-        self._configure_action_button(self.frpc_switch_button, text, variant)
-
-    def toggle_frps(self):
-        action = "stop" if self.frps_active else "restart"
-        threading.Thread(target=self._service_action, args=(action,), daemon=True).start()
+    def restart_frps(self):
+        threading.Thread(target=self._service_action, args=("restart",), daemon=True).start()
 
     def _service_action(self, action):
         operation = self.remote.stop_service if action == "stop" else self.remote.restart_service
@@ -1847,9 +1829,8 @@ class FrpUi:
             self.log(stdout or f"frps {action} requested.")
         self.refresh()
 
-    def toggle_local(self):
-        target = self._disconnect_local if self.daemon.is_running() else self._reconnect_local
-        threading.Thread(target=target, daemon=True).start()
+    def reconnect_local(self):
+        threading.Thread(target=self._reconnect_local, daemon=True).start()
 
     def _reconnect_local(self):
         with self.local_action_lock:
@@ -1858,6 +1839,9 @@ class FrpUi:
             self.daemon.start()
         self.post_ui(self.update_local_text_async)
         self.refresh_async()
+
+    def disconnect_local(self):
+        threading.Thread(target=self._disconnect_local, daemon=True).start()
 
     def _disconnect_local(self):
         with self.local_action_lock:

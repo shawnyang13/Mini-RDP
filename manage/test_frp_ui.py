@@ -510,8 +510,6 @@ class ClientListTests(unittest.TestCase):
         ui.local_hostname = "jupitor"
         ui.local_proxy_names = {"jupitor-rdp"}
         ui.local_display_name = "jupitor-rdp"
-        ui.frpc_switch_button = Mock()
-        ui._configure_action_button = Mock()
 
         ui.set_clients(
             [
@@ -541,31 +539,10 @@ class ClientListTests(unittest.TestCase):
         self.assertTrue(any("RDP    local" in row and "status=connected" in row for row in rows))
 
 
-class ServiceSwitcherTests(unittest.TestCase):
+class ServiceActionTests(unittest.TestCase):
     def ui(self):
         ui = frp_ui.FrpUi.__new__(frp_ui.FrpUi)
-        ui.frps_switch_button = Mock()
-        ui.frpc_switch_button = Mock()
-        ui._configure_action_button = Mock()
         return ui
-
-    def test_frps_switch_uses_stop_red_and_restart_green(self):
-        ui = self.ui()
-
-        ui.set_frps_switch(True)
-        ui._configure_action_button.assert_called_with(ui.frps_switch_button, "Stop", "danger")
-
-        ui.set_frps_switch(False)
-        ui._configure_action_button.assert_called_with(ui.frps_switch_button, "Restart", "success")
-
-    def test_frpc_switch_uses_disconnect_red_and_reconnect_green(self):
-        ui = self.ui()
-
-        ui.set_frpc_switch(True)
-        ui._configure_action_button.assert_called_with(ui.frpc_switch_button, "Disconnect", "danger")
-
-        ui.set_frpc_switch(False)
-        ui._configure_action_button.assert_called_with(ui.frpc_switch_button, "Reconnect", "success")
 
     def test_reconnect_stops_running_daemon_before_starting(self):
         ui = self.ui()
