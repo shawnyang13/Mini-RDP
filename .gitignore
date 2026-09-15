@@ -3,3 +3,4 @@ frpc-win-*.toml
 frp-ui.config.json
 runtime/
 __pycache__/
+*.lnk
