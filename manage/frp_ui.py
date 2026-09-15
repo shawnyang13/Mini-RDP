@@ -705,6 +705,9 @@ class RemoteServer:
     def start_service(self):
         return self.ssh(self.service_command("start"), timeout=15)
 
+    def restart_service(self):
+        return self.ssh(self.service_command("restart"), timeout=15)
+
     def stop_service(self):
         return self.ssh(self.service_command("stop"), timeout=15)
 
@@ -1324,6 +1327,8 @@ class FrpUi:
         "muted": "#64748b",
         "accent": "#0f766e",
         "accent_hover": "#0d5f59",
+        "success": "#15803d",
+        "success_hover": "#166534",
         "danger": "#b42318",
         "danger_hover": "#8f1d14",
         "secondary": "#334155",
@@ -1350,6 +1355,7 @@ class FrpUi:
         self.frps_version_text = StringVar(value="frps: checking...")
         self.frpc_version_text = StringVar(value="frpc: checking...")
         self.update_text = StringVar(value="Update information: checking...")
+        self.frps_active = False
         self.local_tunnel_active = False
         self.local_status_refreshing = False
         self.version_refreshing = False
@@ -1397,11 +1403,10 @@ class FrpUi:
 
         actions = Frame(shell, bg=self.COLORS["bg"])
         actions.pack(side=TOP, fill=X, pady=(0, 12))
-        self._action_button(actions, "Refresh", self.refresh_async, "accent").pack(side=LEFT, padx=(0, 8))
-        self._action_button(actions, "Start frps", self.start_frps, "secondary").pack(side=LEFT, padx=(0, 8))
-        self._action_button(actions, "Stop frps", self.stop_frps, "danger").pack(side=LEFT, padx=(0, 8))
-        self._action_button(actions, "Connect local frpc", self.connect_local, "accent").pack(side=RIGHT, padx=(8, 0))
-        self._action_button(actions, "Disconnect", self.disconnect_local, "secondary").pack(side=RIGHT, padx=(8, 0))
+        self.frps_switch_button = self._action_button(actions, "Restart", self.toggle_frps, "success")
+        self.frps_switch_button.pack(side=LEFT, padx=(0, 8))
+        self.frpc_switch_button = self._action_button(actions, "Reconnect", self.toggle_local, "success")
+        self.frpc_switch_button.pack(side=RIGHT, padx=(8, 0))
 
         status_grid = Frame(shell, bg=self.COLORS["bg"])
         status_grid.pack(side=TOP, fill=X, pady=(0, 12))
@@ -1420,7 +1425,11 @@ class FrpUi:
         rdp_session.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(12, 0))
         self._status_label(rdp_session, self.rdp_session_text).pack(fill=X, padx=14, pady=(0, 14))
 
-        middle = self._card(shell, "Client services")
+        middle = self._card(
+            shell,
+            "Client services",
+            header_action=("Refresh status", self.refresh_async, "secondary"),
+        )
         middle.pack(side=TOP, fill=BOTH, expand=True, pady=(0, 12))
         client_body = Frame(middle, bg=self.COLORS["panel"])
         client_body.pack(fill=BOTH, expand=True, padx=14, pady=(0, 10))
@@ -1444,7 +1453,6 @@ class FrpUi:
         client_scroll.pack(side=RIGHT, fill=Y)
         client_actions = Frame(middle, bg=self.COLORS["panel"])
         client_actions.pack(fill=X, padx=14, pady=(0, 14))
-        self._action_button(client_actions, "Refresh status", self.refresh_async, "secondary").pack(side=LEFT)
         self._action_button(client_actions, "Open selected RDP", self.open_rdp, "accent").pack(side=RIGHT)
 
         bottom = self._card(shell, "Activity log")
@@ -1604,7 +1612,7 @@ class FrpUi:
             self.log("Version check: " + "; ".join(errors))
         self.version_refreshing = False
 
-    def _card(self, parent, title):
+    def _card(self, parent, title, header_action=None):
         frame = Frame(
             parent,
             bg=self.COLORS["panel"],
@@ -1612,14 +1620,19 @@ class FrpUi:
             highlightthickness=1,
             bd=0,
         )
+        header = Frame(frame, bg=self.COLORS["panel"])
+        header.pack(fill=X, padx=14, pady=(9, 5))
         Label(
-            frame,
+            header,
             text=title,
             bg=self.COLORS["panel"],
             fg=self.COLORS["muted"],
             font=self.font_section,
             anchor="w",
-        ).pack(fill=X, padx=14, pady=(12, 8))
+        ).pack(side=LEFT, fill=X, expand=True, pady=3)
+        if header_action:
+            text, command, variant = header_action
+            self._action_button(header, text, command, variant).pack(side=RIGHT)
         return frame
 
     def _status_label(self, parent, variable):
@@ -1657,6 +1670,13 @@ class FrpUi:
         button.bind("<Enter>", lambda _event: button.configure(bg=hover))
         button.bind("<Leave>", lambda _event: button.configure(bg=bg))
         return button
+
+    def _configure_action_button(self, button, text, variant):
+        bg = self.COLORS.get(variant, self.COLORS["secondary"])
+        hover = self.COLORS.get(f"{variant}_hover", bg)
+        button.configure(text=text, bg=bg, activebackground=hover)
+        button.bind("<Enter>", lambda _event: button.configure(bg=hover))
+        button.bind("<Leave>", lambda _event: button.configure(bg=bg))
 
     def close(self):
         self.closed = True
@@ -1728,9 +1748,11 @@ class FrpUi:
             line = (
                 f"Server user: {status.get('ssh_user') or '-'}    "
                 f"host: {status.get('hostname') or '-'}    "
-                f"public IP: {status.get('public_ip') or '-'}    "
+                f"IP: {status.get('public_ip') or '-'}    "
                 f"frps: {status.get('service') or 'unknown'}"
             )
+            frps_active = status.get("service") == "active"
+            self.post_ui(lambda active=frps_active: self.set_frps_switch(active))
             if status.get("error"):
                 self.log(status["error"])
             self.post_ui(lambda: self.server_text.set(line))
@@ -1759,6 +1781,7 @@ class FrpUi:
 
     def set_clients(self, clients, local_active, profile, local_running):
         self.local_tunnel_active = local_active
+        self.set_frpc_switch(local_running)
         self.client_list.delete(0, END)
         active_name = profile.get("name")
         if local_running and active_name:
@@ -1802,31 +1825,39 @@ class FrpUi:
         for _, row in sorted(rows, key=lambda item: item[0]):
             self.client_list.insert(END, row)
 
-    def start_frps(self):
-        threading.Thread(target=self._service_action, args=("start",), daemon=True).start()
+    def set_frps_switch(self, active):
+        self.frps_active = active
+        text, variant = ("Stop", "danger") if active else ("Restart", "success")
+        self._configure_action_button(self.frps_switch_button, text, variant)
 
-    def stop_frps(self):
-        threading.Thread(target=self._service_action, args=("stop",), daemon=True).start()
+    def set_frpc_switch(self, running):
+        text, variant = ("Disconnect", "danger") if running else ("Reconnect", "success")
+        self._configure_action_button(self.frpc_switch_button, text, variant)
+
+    def toggle_frps(self):
+        action = "stop" if self.frps_active else "restart"
+        threading.Thread(target=self._service_action, args=(action,), daemon=True).start()
 
     def _service_action(self, action):
-        code, stdout, stderr = self.remote.start_service() if action == "start" else self.remote.stop_service()
+        operation = self.remote.stop_service if action == "stop" else self.remote.restart_service
+        code, stdout, stderr = operation()
         if code:
             self.log(stderr or f"systemctl {action} failed")
         else:
             self.log(stdout or f"frps {action} requested.")
         self.refresh()
 
-    def connect_local(self):
-        threading.Thread(target=self._connect_local, daemon=True).start()
+    def toggle_local(self):
+        target = self._disconnect_local if self.daemon.is_running() else self._reconnect_local
+        threading.Thread(target=target, daemon=True).start()
 
-    def _connect_local(self):
+    def _reconnect_local(self):
         with self.local_action_lock:
+            if self.daemon.is_running():
+                self.daemon.stop()
             self.daemon.start()
         self.post_ui(self.update_local_text_async)
         self.refresh_async()
-
-    def disconnect_local(self):
-        threading.Thread(target=self._disconnect_local, daemon=True).start()
 
     def _disconnect_local(self):
         with self.local_action_lock:
