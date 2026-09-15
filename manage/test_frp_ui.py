@@ -165,6 +165,32 @@ class StartupManagerTests(unittest.TestCase):
         self.assertNotIn("Unregister-ScheduledTask", script)
 
 
+class WslStartupTests(unittest.TestCase):
+    @patch("frp_ui.daemon_log")
+    @patch("frp_ui.run_command", return_value=(0, "", ""))
+    def test_configured_wsl_service_is_started(self, run, log):
+        config = {
+            "startup": {
+                "wsl_distribution": "Ubuntu",
+                "wsl_services": ["ssh.socket"],
+            }
+        }
+
+        frp_ui.start_wsl_services(config)
+
+        run.assert_called_once_with(
+            ["wsl.exe", "-d", "Ubuntu", "--exec", "systemctl", "start", "ssh.socket"],
+            timeout=30,
+        )
+        self.assertIn("is ready", log.call_args.args[1])
+
+    @patch("frp_ui.run_command")
+    def test_unconfigured_wsl_startup_does_nothing(self, run):
+        frp_ui.start_wsl_services({"startup": {}})
+
+        run.assert_not_called()
+
+
 class DaemonMonitorTests(unittest.TestCase):
     def manager(self):
         return frp_ui.FrpcDaemon({}, lambda _: None, persist_allocations=False, run_monitor=False)

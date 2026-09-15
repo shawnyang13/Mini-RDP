@@ -34,7 +34,9 @@
   },
   "extra_proxies": [],
   "startup": {
-    "name": "FRP Windows frpc Daemon"
+    "name": "FRP Windows frpc Daemon",
+    "wsl_distribution": "",
+    "wsl_services": []
   },
   "poll_seconds": 5
 }

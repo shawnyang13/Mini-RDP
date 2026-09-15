@@ -1981,6 +1981,31 @@ def run_daemon(config):
         close_windows_handle(mutex)
 
 
+def start_wsl_services(config):
+    startup = config.get("startup", {})
+    distribution = str(startup.get("wsl_distribution") or "").strip()
+    services = startup.get("wsl_services") or []
+    if not distribution or not services:
+        return
+
+    for service in services:
+        service = str(service).strip()
+        if not service:
+            continue
+        code, stdout, stderr = run_command(
+            ["wsl.exe", "-d", distribution, "--exec", "systemctl", "start", service],
+            timeout=30,
+        )
+        if code:
+            daemon_log(
+                config,
+                f"Unable to start WSL service {service} in {distribution}: "
+                f"{stderr or stdout or f'exit code {code}'}",
+            )
+        else:
+            daemon_log(config, f"WSL service {service} in {distribution} is ready.")
+
+
 def run_supervisor(config):
     mutex, already_running = acquire_windows_mutex(r"Local\FRPWindowsUIDaemonSupervisor")
     if already_running:
@@ -1988,6 +2013,7 @@ def run_supervisor(config):
         return
 
     try:
+        start_wsl_services(config)
         command = [pythonw_path(), str(Path(__file__).resolve()), "--daemon"]
         while True:
             process = subprocess.Popen(
