@@ -9,8 +9,9 @@ python -m pip install pyinstaller
 .\package\build-wfh.ps1
 ```
 
-输出程序为 `package\dist\WFH.exe`。配置不会嵌入 EXE；将私有
-`frp-ui.config.json` 放在 EXE 同级目录即可。本机测试时可自动复制当前配置：
+输出程序为 `package\dist\WFH.exe`。脚本会创建 `package\dist\config` 并复制一份示例配置。
+配置不会嵌入 EXE；将私有 `frp-ui.config.json` 放在 `package\dist\config` 目录即可。
+本机测试时可自动复制当前配置：
 
 ```powershell
 .\package\build-wfh.ps1 -IncludeLocalConfig

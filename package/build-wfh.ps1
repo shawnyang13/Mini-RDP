@@ -12,7 +12,7 @@ $versionPath = Join-Path $projectRoot "deploy\frp-version.txt"
 $distPath = Join-Path $packageDir "dist"
 $buildPath = Join-Path $packageDir "build"
 
-python -c "import PyInstaller" 2>$null
+python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('PyInstaller') else 1)"
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller is not installed. Run: python -m pip install pyinstaller"
 }
@@ -37,13 +37,15 @@ try {
         throw "PyInstaller failed with exit code $LASTEXITCODE."
     }
 
+    $distConfigDir = Join-Path $distPath "config"
+    New-Item -ItemType Directory -Path $distConfigDir -Force | Out-Null
+    Copy-Item -LiteralPath $exampleConfigPath -Destination (Join-Path $distConfigDir "frp-ui.config.example.json") -Force
+
     if ($IncludeLocalConfig) {
-        $localConfig = Join-Path $projectRoot "frp-ui.config.json"
+        $localConfig = Join-Path $projectRoot "config\frp-ui.config.json"
         if (-not (Test-Path -LiteralPath $localConfig)) {
-            throw "Local frp-ui.config.json was not found."
+            throw "Local config\frp-ui.config.json was not found."
         }
-        $distConfigDir = Join-Path $distPath "config"
-        New-Item -ItemType Directory -Path $distConfigDir -Force | Out-Null
         Copy-Item -LiteralPath $localConfig -Destination (Join-Path $distConfigDir "frp-ui.config.json") -Force
     }
 
