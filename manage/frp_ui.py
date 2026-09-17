@@ -1590,8 +1590,10 @@ class ClientInventory:
         return [item for key, item in by_name.items() if key]
 
     def service_clients(self):
-        """Include offline records and collapse file transports into one service icon."""
-        clients = self.dashboard_clients()
+        """Show configured services, excluding frps history whose config was removed."""
+        clients = [item for item in self.dashboard_clients()
+                   if str(item.get("status", "")).lower() in {"online", "running", "active"}
+                   or item.get("remote_port")]
         if not self.config.get("frps_dashboard", {}).get("enabled"):
             return clients
         shares = {}
@@ -1609,6 +1611,8 @@ class ClientInventory:
                         continue
                     name = raw_name[:-(len(kind) + 1)]
                     status = proxy.get("status") or proxy.get("phase") or "unknown"
+                    if not conf and str(status).lower() not in {"online", "running", "active"}:
+                        continue
                     existing = shares.get(name)
                     if existing and existing["status"] in {"online", "running", "active"}:
                         continue
@@ -2109,9 +2113,8 @@ class FrpUi:
             name = "wfh-files-" + share["name"]
             configured[name] = {"name": name, "label": share["name"], "service": "FILE",
                                 "enabled": files.get("auto_start", True)}
-        # Preserve previously discovered remote services when the dashboard drops them.
-        records = {item["name"]: dict(item, status="disconnected")
-                   for item in getattr(self, "service_items", []) if not item.get("is_local")}
+        # Each snapshot replaces remote records; configured local services remain visible.
+        records = {}
         for name, item in configured.items():
             records[name] = dict(item, status="disconnected", is_local=True)
         for client in clients:

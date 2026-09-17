@@ -14,12 +14,22 @@ class ServiceIconStateTests(unittest.TestCase):
         ui.config = {"files": {"shares": [{"name": "local-share"}]}}
         return ui
 
-    def test_disappearing_remote_service_stays_visible_but_disconnected(self):
+    def test_disappearing_remote_service_is_removed(self):
         ui = self.ui()
         ui.set_clients([{"name": "remote-SSH", "service": "SSH", "status": "online"}], False, {}, False)
         ui.set_clients([], False, {}, False)
-        remote = next(item for item in ui.service_items if item["name"] == "remote-SSH")
-        self.assertEqual(remote["status"], "disconnected")
+        self.assertFalse(any(item["name"] == "remote-SSH" for item in ui.service_items))
+        self.assertTrue(any(item["name"] == "local-RDP" for item in ui.service_items))
+
+    def test_deleted_frps_placeholders_are_not_services(self):
+        inventory = frp_ui.ClientInventory({"frps_dashboard": {"enabled": True}})
+        inventory.dashboard_request = Mock(return_value=[])
+        inventory.dashboard_clients = Mock(return_value=[
+            {"name": "win-a-rdp", "status": "offline", "remote_port": None},
+            {"name": "win-b-rdp", "status": "offline", "remote_port": None},
+            {"name": "configured-RDP", "status": "offline", "remote_port": 63382},
+        ])
+        self.assertEqual([item["name"] for item in inventory.service_clients()], ["configured-RDP"])
 
     def test_files_are_independent_of_disconnected_rdp_and_respect_switch(self):
         ui = self.ui()
@@ -34,7 +44,7 @@ class ServiceIconStateTests(unittest.TestCase):
 
     def test_file_transports_collapse_and_relay_online_is_connected(self):
         inventory = frp_ui.ClientInventory({"frps_dashboard": {"enabled": True}})
-        inventory.dashboard_clients = Mock(return_value=[{"name": "remote-RDP", "status": "offline"}])
+        inventory.dashboard_clients = Mock(return_value=[{"name": "remote-RDP", "status": "offline", "remote_port": 63380}])
         inventory.dashboard_request = Mock(side_effect=[
             {"proxies": [{"name": "wfh-files-remote-share-stcp", "status": "online"}]},
             {"proxies": [{"name": "wfh-files-remote-share-xtcp", "status": "offline"}]},
