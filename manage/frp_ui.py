@@ -24,6 +24,7 @@ from tkinter import font as tkfont
 
 from file_sharing import FileManager, settings_signature as file_settings_signature
 from files_ui import FilesWindow
+from service_icons import ServiceIcons
 
 if os.name == "nt":
     import winreg
@@ -1588,6 +1589,35 @@ class ClientInventory:
             by_name[item.get("name", "")] = existing
         return [item for key, item in by_name.items() if key]
 
+    def service_clients(self):
+        """Include offline records and collapse file transports into one service icon."""
+        clients = self.dashboard_clients()
+        if not self.config.get("frps_dashboard", {}).get("enabled"):
+            return clients
+        shares = {}
+        for kind in ("stcp", "xtcp"):
+            for endpoint in (f"/api/proxy/{kind}", f"/api/proxies/{kind}"):
+                try:
+                    payload = self.dashboard_request(endpoint)
+                    proxies = payload if isinstance(payload, list) else payload.get("proxies", [])
+                except (urllib.error.URLError, TimeoutError, ValueError):
+                    continue
+                for proxy in proxies:
+                    conf = proxy.get("conf") or {}
+                    raw_name = proxy.get("name") or conf.get("name") or ""
+                    if not raw_name.startswith("wfh-files-") or not raw_name.endswith("-" + kind):
+                        continue
+                    name = raw_name[:-(len(kind) + 1)]
+                    status = proxy.get("status") or proxy.get("phase") or "unknown"
+                    existing = shares.get(name)
+                    if existing and existing["status"] in {"online", "running", "active"}:
+                        continue
+                    shares[name] = {"name": name, "label": name[len("wfh-files-"):],
+                                    "service": "FILE", "status": str(status).lower(),
+                                    "hostname": (conf.get("annotations") or {}).get("hostname", "")}
+                break
+        return clients + list(shares.values())
+
 
 class FrpUi:
     COLORS = {
@@ -1712,20 +1742,7 @@ class FrpUi:
         middle.pack(side=TOP, fill=BOTH, expand=True, pady=(0, 12))
         client_body = Frame(middle, bg=self.COLORS["panel"])
         client_body.pack(fill=BOTH, expand=True, padx=14, pady=(0, 10))
-        self.client_list = Listbox(
-            client_body,
-            height=10,
-            bg=self.COLORS["list_bg"],
-            fg=self.COLORS["list_fg"],
-            selectbackground=self.COLORS["accent"],
-            selectforeground="#ffffff",
-            borderwidth=0,
-            highlightthickness=1,
-            highlightbackground=self.COLORS["line"],
-            highlightcolor=self.COLORS["accent"],
-            activestyle="none",
-            font=self.font_mono,
-        )
+        self.client_list = ServiceIcons(client_body, self.open_selected_service)
         client_scroll = Scrollbar(client_body, orient="vertical", command=self.client_list.yview)
         self.client_list.configure(yscrollcommand=client_scroll.set)
         self.client_list.pack(side=LEFT, fill=BOTH, expand=True)
@@ -2052,7 +2069,7 @@ class FrpUi:
             except OSError as exc:
                 rdp_text = f"RDP session status unavailable: {exc}"
             self.post_ui(lambda text=rdp_text: self.rdp_session_text.set(text))
-            clients = self.inventory.clients()
+            clients = self.inventory.service_clients()
             processes = self.daemon.process_snapshot()
             profile = self.daemon.active_profile(processes)
             local_running = self.daemon.is_running(processes)
@@ -2068,53 +2085,52 @@ class FrpUi:
     def set_clients(self, clients, local_active, profile, local_running):
         self.last_clients = clients
         self.local_tunnel_active = local_active = bool(local_active and local_running)
-        self.client_list.delete(0, END)
         config = getattr(self, "config", {})
-        tunnel_names = {config.get("local_client", {}).get("name"), self.local_display_name}
-        tunnel_names.update(item.get("name") for item in config.get("extra_proxies", []))
+        local = config.get("local_client", {})
         active_name = profile.get("name")
         if local_running and active_name:
             self.local_proxy_names.add(active_name)
             self.local_display_name = active_name
         local_name = self.local_display_name
-        seen_names = set()
-        rows = []
+        configured = {}
+        if local_name:
+            configured[local_name] = {"name": local_name, "service": "RDP",
+                                      "remote_port": profile.get("remote_port"), "enabled": local.get("enabled", True)}
+        for proxy in config.get("extra_proxies", []):
+            service = proxy_service_label(proxy.get("name"), proxy)
+            name = proxy.get("name")
+            if name == "auto":
+                name = f"{socket.gethostname()}-{service}"
+            if name:
+                configured[name] = dict(proxy, name=name, service=service,
+                                        enabled=local.get("enabled", True) and proxy.get("enabled", True))
+        files = config.get("files", {})
+        for share in files.get("shares", []):
+            name = "wfh-files-" + share["name"]
+            configured[name] = {"name": name, "label": share["name"], "service": "FILE",
+                                "enabled": files.get("auto_start", True)}
+        # Preserve previously discovered remote services when the dashboard drops them.
+        records = {item["name"]: dict(item, status="disconnected")
+                   for item in getattr(self, "service_items", []) if not item.get("is_local")}
+        for name, item in configured.items():
+            records[name] = dict(item, status="disconnected", is_local=True)
         for client in clients:
             name = client.get("name")
-            host = str(client.get("hostname") or client.get("name") or "").lower()
-            is_local = host == self.local_hostname or name in self.local_proxy_names or name in tunnel_names
-            service = client.get("service") or proxy_service_label(client.get("name"), client)
-            port = client.get("remote_port") or "-"
-            status = client.get("status") or "-"
-            if name in tunnel_names and not local_running:
-                status = "disconnected"
-            if is_local and name == local_name:
-                status = "connected" if local_active else ("running" if local_running else "disconnected")
-                port = profile.get("remote_port") if local_running else None
-                port = port or "-"
-            scope = "local " if is_local else "remote"
-            rows.append(
-                (
-                    is_local,
-                    f"{service:5}  {scope}  {name}  "
-                    f"host={client.get('hostname', '-')}  port={port}  status={status}",
-                )
-            )
-            seen_names.add(name)
-        if local_name and local_name not in seen_names:
-            status = "connected" if local_active else ("running" if local_running else "disconnected")
-            port = profile.get("remote_port") if local_running else None
-            port = port or "-"
-            service = proxy_service_label(local_name)
-            rows.append(
-                (
-                    True,
-                    f"{service:5}  local   {local_name}  "
-                    f"host={socket.gethostname()}  port={port}  status={status}",
-                )
-            )
-        for _, row in sorted(rows, key=lambda item: item[0]):
-            self.client_list.insert(END, row)
+            if not name:
+                continue
+            item = dict(records.get(name, {}), **client)
+            item["service"] = client.get("service") or proxy_service_label(name, client)
+            item["is_local"] = name in configured or str(client.get("hostname", "")).lower() == self.local_hostname
+            if name in configured and not configured[name].get("enabled", True):
+                item["status"] = "disconnected"
+            if name in configured and item["service"] != "FILE" and not local_running:
+                item["status"] = "disconnected"
+            records[name] = item
+        if local_name in records:
+            records[local_name].update(status="connected" if local_active else "disconnected",
+                                       remote_port=profile.get("remote_port") if local_running else None)
+        self.service_items = sorted(records.values(), key=lambda item: (item.get("is_local", False), item["name"].lower()))
+        self.client_list.set_items(self.service_items)
 
     def stop_frps(self):
         threading.Thread(target=self._service_action, args=("stop",), daemon=True).start()
@@ -2390,19 +2406,22 @@ class FrpUi:
         )
         self.post_ui(lambda: self.startup_text.set(text))
 
+    def open_selected_service(self):
+        item = self.client_list.selected()
+        if item and item["service"] == "FILE":
+            self.open_files()
+        elif item and item["service"] == "RDP":
+            self.open_rdp()
+
     def open_rdp(self):
-        selection = self.client_list.curselection()
-        if not selection:
+        item = self.client_list.selected()
+        if not item:
             messagebox.showinfo("RDP", "Select a client first.")
             return
-        text = self.client_list.get(selection[0])
-        if text.split(maxsplit=1)[0].upper() != "RDP":
+        if item["service"] != "RDP":
             messagebox.showinfo("RDP", "The selected service is not RDP.")
             return
-        port = None
-        for part in text.split():
-            if part.startswith("port="):
-                port = part.split("=", 1)[1]
+        port = item.get("remote_port")
         server = self.config.get("remote_server", {}).get("public_ip") or self.config.get("remote_server", {}).get("ssh_host")
         if not port or port == "-":
             messagebox.showerror("RDP", "Selected client has no remote port.")

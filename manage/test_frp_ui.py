@@ -678,15 +678,15 @@ class ClientListTests(unittest.TestCase):
             local_running=True,
         )
 
-        rows = [call.args[1] for call in ui.client_list.insert.call_args_list]
+        rows = ui.client_list.set_items.call_args.args[0]
         self.assertEqual(len(rows), 2)
-        self.assertTrue(any("SSH    local" in row and "jupitor-wsl-ssh" in row for row in rows))
-        self.assertTrue(any("RDP    local" in row and "status=connected" in row for row in rows))
+        self.assertTrue(any(row["service"] == "SSH" and row["name"] == "jupitor-wsl-ssh" for row in rows))
+        self.assertTrue(any(row["service"] == "RDP" and row["status"] == "connected" for row in rows))
 
         ui.client_list.reset_mock()
         ui.set_clients(ui.last_clients, True, {"name": "jupitor-rdp"}, False)
-        rows = [call.args[1] for call in ui.client_list.insert.call_args_list]
-        self.assertTrue(all("status=disconnected" in row for row in rows))
+        rows = ui.client_list.set_items.call_args.args[0]
+        self.assertTrue(all(row["status"] == "disconnected" for row in rows))
         self.assertFalse(ui.local_tunnel_active)
 
 
