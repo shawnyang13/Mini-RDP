@@ -11,6 +11,39 @@ $exampleConfigPath = Join-Path $projectRoot "config\frp-ui.config.example.json"
 $versionPath = Join-Path $projectRoot "deploy\frp-version.txt"
 $distPath = Join-Path $packageDir "dist"
 $buildPath = Join-Path $packageDir "build"
+$targetExe = [System.IO.Path]::GetFullPath((Join-Path $distPath "WFH.exe"))
+
+function Get-TargetProcesses {
+    @(Get-Process -Name WFH -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and [string]::Equals($_.Path, $targetExe, [System.StringComparison]::OrdinalIgnoreCase)
+    })
+}
+
+$running = @(Get-TargetProcesses)
+if ($running.Count -gt 0) {
+    Write-Host "WFH is running from $targetExe"
+    Write-Host "Closing it stops its background services and may interrupt connections or pending file transfers."
+    $answer = Read-Host "Close this WFH and its process trees, then build? [y/N]"
+    if ($answer -notmatch '^(?i:y|yes)$') {
+        throw "Build cancelled. Close WFH and its background services before retrying."
+    }
+    # Stop supervisors first so they cannot recreate workers.
+    $details = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $targetExe })
+    $ordered = @($details | Sort-Object @{ Expression = { if ($_.CommandLine -like '*--supervisor*') { 0 } else { 1 } } })
+    foreach ($item in $ordered) {
+        $current = Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue
+        if ($current -and $current.Path -eq $targetExe) {
+            & taskkill.exe /PID $item.ProcessId /T /F | Out-Host
+        }
+    }
+    $deadline = (Get-Date).AddSeconds(15)
+    while (@(Get-TargetProcesses).Count -gt 0 -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 200
+    }
+    if (@(Get-TargetProcesses).Count -gt 0) {
+        throw "WFH is still running or was restarted. Stop its startup task and retry; output was not overwritten."
+    }
+}
 
 python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('PyInstaller') else 1)"
 if ($LASTEXITCODE -ne 0) {

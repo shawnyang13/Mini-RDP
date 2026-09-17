@@ -25,6 +25,7 @@ from tkinter import font as tkfont
 from file_sharing import FileManager, settings_signature as file_settings_signature
 from files_ui import FilesWindow
 from service_icons import ServiceIcons
+from instance_session import InstanceSession, InstanceBusy
 
 if os.name == "nt":
     import winreg
@@ -409,6 +410,9 @@ def activate_existing_ui():
         return
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.FindWindowW.restype = ctypes.c_void_p
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
     window = user32.FindWindowW(None, "WFH")
     if window:
         user32.ShowWindow(window, 9)
@@ -2647,6 +2651,23 @@ def main():
     parser.add_argument("--files-check", action="store_true", help="check dependencies and generated file tunnel config")
     args = parser.parse_args()
 
+    background = args.supervisor or args.daemon or args.files_daemon
+    control = any((args.check, args.check_auto_port, args.files_start, args.files_stop,
+                   args.files_status, args.files_check))
+    role = ("supervisor" if args.supervisor else "daemon" if args.daemon else
+            "files" if args.files_daemon else f"control-{os.getpid()}" if control else "ui")
+    try:
+        with InstanceSession(PROJECT_DIR, role):
+            return run_application(args, parser)
+    except InstanceBusy as exc:
+        if not background and not control:
+            activate_existing_ui()
+            messagebox.showinfo("WFH", str(exc))
+        elif control:
+            parser.exit(1, str(exc) + "\n")
+
+
+def run_application(args, parser):
     config = load_config()
     if not any((args.smoke_test, args.check, args.check_auto_port, args.files_status, args.files_check)):
         config = initialize_service_defaults(config)

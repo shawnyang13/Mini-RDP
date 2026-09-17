@@ -8,7 +8,7 @@
 
 ```powershell
 python -m pip install pyinstaller
-.\package\build-wfh.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\package\build-wfh.ps1
 ```
 
 输出程序为 `package\dist\WFH.exe`。脚本会创建 `package\dist\config` 并复制一份示例配置。
@@ -16,8 +16,10 @@ python -m pip install pyinstaller
 本机测试时可自动复制当前配置：
 
 ```powershell
-.\package\build-wfh.ps1 -IncludeLocalConfig
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\package\build-wfh.ps1 -IncludeLocalConfig
 ```
+
+构建时关闭确认、前后台单实例及切换目录的行为见 [WFH 单实例说明](docs/wfh-single-instance.md)。
 
 应用图标为 `package\assets\wfh-app-logo.png`。
 
