@@ -41,6 +41,13 @@ try {
     New-Item -ItemType Directory -Path $distConfigDir -Force | Out-Null
     Copy-Item -LiteralPath $exampleConfigPath -Destination (Join-Path $distConfigDir "frp-ui.config.example.json") -Force
 
+    $rclonePath = Join-Path $projectRoot "tools\rclone.exe"
+    if (Test-Path -LiteralPath $rclonePath) {
+        $distToolsDir = Join-Path $distPath "tools"
+        New-Item -ItemType Directory -Path $distToolsDir -Force | Out-Null
+        Copy-Item -LiteralPath $rclonePath -Destination (Join-Path $distToolsDir "rclone.exe") -Force
+    }
+
     if ($IncludeLocalConfig) {
         $localConfig = Join-Path $projectRoot "config\frp-ui.config.json"
         if (-not (Test-Path -LiteralPath $localConfig)) {

@@ -1,3 +1,2 @@
-# The Python UI currently uses only the Python standard library.
-# Keep this file so setup commands remain consistent:
-#   python -m pip install -r requirements.txt
+# Native process details avoid slow or unavailable Windows WMI queries.
+psutil==7.2.2

@@ -2,6 +2,7 @@
 frpc-win-*.toml
 frp-ui.config.json
 runtime/
+tools/
 __pycache__/
 *.lnk
 package/build/

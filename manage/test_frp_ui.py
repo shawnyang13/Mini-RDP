@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -170,6 +171,25 @@ class StartupManagerTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertEqual(manager._powershell.call_count, 1)
+
+    def test_task_registration_script_parses_with_path_migration(self):
+        manager = self.manager()
+        manager._powershell = Mock(return_value=(0, "", ""))
+        manager._delete_registry_entries = Mock(return_value=[])
+        with patch("frp_ui.frp_supervisor_processes", return_value=[{"ProcessId": 51}]):
+            manager.enable()
+        script = manager._powershell.call_args.args[0]
+        self.assertIn("$actionChanged", script)
+        self.assertIn("Stop-ScheduledTask", script)
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             "$tokens=$null; $parseErrors=$null; "
+             "[System.Management.Automation.Language.Parser]::ParseInput([Console]::In.ReadToEnd(), "
+             "[ref]$tokens, [ref]$parseErrors) | Out-Null; "
+             "if ($parseErrors.Count) { $parseErrors | Out-String | Write-Output; exit 1 }"],
+            input=script, text=True, capture_output=True, timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_disable_only_disables_task(self):
         manager = self.manager()
@@ -404,21 +424,33 @@ class DaemonMonitorTests(unittest.TestCase):
                 self.assertIsNone(edited["local_client"]["remote_port"])
 
     @patch("frp_ui.run_command")
-    def test_process_stop_succeeds_without_elevation(self, run):
-        run.return_value = (0, "stopped", "")
+    @patch("frp_ui.psutil.wait_procs", return_value=([], []))
+    @patch("frp_ui.psutil.Process")
+    def test_process_stop_succeeds_without_elevation(self, process, wait, run):
+        child = Mock()
+        process.return_value.children.return_value = [child]
+        manager = self.manager()
+
+        self.assertEqual(manager.terminate_pid(42, allow_elevation=True), "")
+        process.return_value.kill.assert_called_once()
+        child.kill.assert_called_once()
+        run.assert_not_called()
+
+    @patch("frp_ui.run_command")
+    @patch("frp_ui.psutil.Process", side_effect=frp_ui.psutil.AccessDenied(42))
+    def test_process_stop_retries_with_elevation(self, process, run):
+        run.return_value = (0, "", "")
         manager = self.manager()
 
         self.assertEqual(manager.terminate_pid(42, allow_elevation=True), "")
         self.assertEqual(run.call_count, 1)
+        self.assertIn("Start-Process", run.call_args.args[0][-1])
 
     @patch("frp_ui.run_command")
-    def test_process_stop_retries_with_elevation(self, run):
-        run.side_effect = [(1, "", "Access is denied"), (0, "", "")]
-        manager = self.manager()
-
-        self.assertEqual(manager.terminate_pid(42, allow_elevation=True), "")
-        self.assertEqual(run.call_count, 2)
-        self.assertIn("Start-Process", run.call_args_list[1].args[0][-1])
+    @patch("frp_ui.psutil.Process", side_effect=frp_ui.psutil.AccessDenied(42))
+    def test_background_controls_report_access_denied_without_elevation(self, process, run):
+        self.assertIn("PID 42", self.manager().terminate_pid(42, allow_elevation=False))
+        run.assert_not_called()
 
     @patch("frp_ui.RemoteServer.used_ports", return_value=set())
     @patch("frp_ui.validated_local_client")
@@ -622,6 +654,7 @@ class ClientListTests(unittest.TestCase):
         ui.local_hostname = "jupitor"
         ui.local_proxy_names = {"jupitor-rdp"}
         ui.local_display_name = "jupitor-rdp"
+        ui.config = {"extra_proxies": [{"name": "jupitor-wsl-ssh"}]}
 
         ui.set_clients(
             [
@@ -650,13 +683,42 @@ class ClientListTests(unittest.TestCase):
         self.assertTrue(any("SSH    local" in row and "jupitor-wsl-ssh" in row for row in rows))
         self.assertTrue(any("RDP    local" in row and "status=connected" in row for row in rows))
 
+        ui.client_list.reset_mock()
+        ui.set_clients(ui.last_clients, True, {"name": "jupitor-rdp"}, False)
+        rows = [call.args[1] for call in ui.client_list.insert.call_args_list]
+        self.assertTrue(all("status=disconnected" in row for row in rows))
+        self.assertFalse(ui.local_tunnel_active)
+
+
+class NativeProcessTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows process snapshot")
+    def test_native_snapshot_finds_current_process(self):
+        self.assertIn(os.getpid(), dict(frp_ui.windows_process_names()))
+
+    @patch("frp_ui.windows_process_names", return_value=[(1, "protected.exe"), (2, "FRPC.EXE"), (3, "frpc.exe")])
+    @patch("frp_ui.psutil.Process")
+    def test_unrelated_processes_are_never_opened_and_exited_process_is_skipped(self, process, names):
+        item = Mock()
+        item.exe.return_value = r"C:\Program Files\frp\frpc.exe"
+        item.cmdline.return_value = [item.exe.return_value, "-c", r"C:\my project\frpc.toml"]
+        process.side_effect = [item, frp_ui.psutil.NoSuchProcess(3)]
+        with patch("frp_ui.os.name", "nt"):
+            records = frp_ui.windows_processes_by_name("frpc.exe")
+        self.assertEqual([call.args[0] for call in process.call_args_list], [2, 3])
+        self.assertEqual([item["ProcessId"] for item in records], [2])
+        self.assertIn('"C:\\my project\\frpc.toml"', records[0]["CommandLine"])
+
 
 class ServiceActionTests(unittest.TestCase):
     def ui(self):
         ui = frp_ui.FrpUi.__new__(frp_ui.FrpUi)
         return ui
 
-    def test_reconnect_stops_running_daemon_before_starting(self):
+    @patch("frp_ui.save_config")
+    @patch("frp_ui.validated_extra_proxies")
+    @patch("frp_ui.validated_local_client")
+    @patch("frp_ui.load_config", return_value={"local_client": {"enabled": False}})
+    def test_reconnect_persists_enable_without_killing_file_services(self, load, validate, extras, save):
         ui = self.ui()
         ui.daemon = Mock()
         ui.daemon.is_running.return_value = True
@@ -664,10 +726,56 @@ class ServiceActionTests(unittest.TestCase):
         ui.post_ui = Mock()
         ui.refresh_async = Mock()
         ui.update_local_text_async = Mock()
+        ui.config = {}
+        ui.apply_persistent_services = Mock()
 
         ui._reconnect_local()
 
-        self.assertEqual(ui.daemon.method_calls[:3], [call.is_running(), call.stop(), call.start()])
+        self.assertTrue(save.call_args.args[0]["local_client"]["enabled"])
+        self.assertIn("restart_requested_at", save.call_args.args[0]["local_client"])
+        ui.apply_persistent_services.assert_called_once()
+        ui.daemon.stop.assert_not_called()
+        ui.daemon.restart_tunnel_daemon.assert_called_once()
+        self.assertFalse(ui.local_tunnel_active)
+
+    def test_stale_refresh_cannot_override_new_button_action(self):
+        ui = self.ui()
+        ui.local_action_generation = 2
+        ui.set_clients = Mock()
+        ui.apply_client_snapshot(1, [], True, {}, True)
+        ui.set_clients.assert_not_called()
+        ui.apply_client_snapshot(2, [], False, {}, False)
+        ui.set_clients.assert_called_once()
+
+    def test_stopped_process_overrides_cached_connected_label(self):
+        ui = self.ui()
+        ui.config = {}
+        ui.local_tunnel_active = True
+        ui.daemon = Mock()
+        ui.daemon.active_profile.return_value = {}
+        ui.daemon.is_managed_running.return_value = False
+        ui.daemon.is_running.return_value = False
+        ui.post_ui = lambda callback: callback()
+        ui.apply_client_snapshot = Mock()
+        ui._apply_local_text = Mock()
+        ui._update_local_text()
+        self.assertIn("Local frpc: stopped", ui._apply_local_text.call_args.args[0])
+
+    @patch("frp_ui.save_config")
+    @patch("frp_ui.load_config", return_value={"local_client": {"enabled": True}})
+    def test_disconnect_applies_saved_config_and_reports_control_failure(self, load, save):
+        ui = self.ui()
+        ui.config = {}
+        ui.local_action_lock = threading.Lock()
+        ui.daemon = Mock()
+        ui.daemon.restart_tunnel_daemon.side_effect = RuntimeError("access denied")
+        ui.log = Mock()
+        ui.post_ui = Mock()
+        ui.refresh_async = Mock()
+        ui._disconnect_local()
+        self.assertFalse(save.call_args.args[0]["local_client"]["enabled"])
+        self.assertIn("access denied", ui.log.call_args.args[0])
+        ui.refresh_async.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@
     "password": ""
   },
   "local_client": {
+    "enabled": true,
     "name": "auto",
     "server_addr": "YOUR_FRP_SERVER",
     "server_port": 7000,
@@ -33,6 +34,12 @@
     "stop_all_frpc_on_disconnect": false
   },
   "extra_proxies": [],
+  "files": {
+    "rclone_path": ".\\tools\\rclone.exe",
+    "auto_start": true,
+    "shares": [],
+    "mounts": []
+  },
   "startup": {
     "name": "FRP Windows frpc Daemon",
     "wsl_distribution": "",

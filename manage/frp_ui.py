@@ -1,6 +1,7 @@
 import argparse
 import base64
 import ctypes
+import hashlib
 import json
 import os
 import queue
@@ -16,8 +17,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from ctypes import wintypes
+import psutil
 from tkinter import BOTH, END, LEFT, RIGHT, TOP, X, Y, Button, Frame, Label, Listbox, PhotoImage, Scrollbar, StringVar, TclError, Text, Tk, Toplevel, messagebox
 from tkinter import font as tkfont
+
+from file_sharing import FileManager, settings_signature as file_settings_signature
+from files_ui import FilesWindow
 
 if os.name == "nt":
     import winreg
@@ -147,20 +153,49 @@ def run_command(args, timeout=10):
 def windows_processes_by_name(name):
     if os.name != "nt":
         return []
-    ps = (
-        f"Get-CimInstance Win32_Process -Filter \"name = '{name}'\" | "
-        "Select-Object ProcessId,CommandLine,ExecutablePath | ConvertTo-Json -Compress"
-    )
-    code, stdout, _ = run_command(["powershell", "-NoProfile", "-Command", ps], timeout=8)
-    if code or not stdout:
-        return []
+    records = []
+    for pid, executable_name in windows_process_names():
+        if executable_name.casefold() != name.casefold():
+            continue
+        try:
+            process = psutil.Process(pid)
+            records.append({"ProcessId": pid, "ExecutablePath": process.exe(),
+                            "CommandLine": subprocess.list2cmdline(process.cmdline())})
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return records
+
+
+def windows_process_names():
+    """Enumerate names without WMI or opening unrelated, potentially protected processes."""
+    class ProcessEntry(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260)]
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    for method in (kernel.Process32FirstW, kernel.Process32NextW):
+        method.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry)]
+        method.restype = wintypes.BOOL
+    handle = kernel.CreateToolhelp32Snapshot(2, 0)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
-        data = json.loads(stdout)
-    except json.JSONDecodeError:
-        return []
-    if isinstance(data, dict):
-        data = [data]
-    return data
+        entry = ProcessEntry()
+        entry.dwSize = ctypes.sizeof(entry)
+        found = kernel.Process32FirstW(handle, ctypes.byref(entry))
+        records = []
+        while found:
+            records.append((entry.th32ProcessID, entry.szExeFile))
+            found = kernel.Process32NextW(handle, ctypes.byref(entry))
+        if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+            raise ctypes.WinError(ctypes.get_last_error())
+        return records
+    finally:
+        close_windows_handle(handle)
 
 
 def active_rdp_sessions():
@@ -285,6 +320,7 @@ def frp_daemon_processes():
             item
             for item in windows_processes_by_name(Path(sys.executable).name)
             if "--daemon" in str(item.get("CommandLine") or "").lower()
+            and os.path.normcase(str(item.get("ExecutablePath") or "")) == os.path.normcase(sys.executable)
         ]
     script_path = str(Path(__file__).resolve()).lower()
     processes = windows_processes_by_name("python.exe") + windows_processes_by_name("pythonw.exe")
@@ -304,6 +340,7 @@ def frp_supervisor_processes():
             item
             for item in windows_processes_by_name(Path(sys.executable).name)
             if "--supervisor" in str(item.get("CommandLine") or "").lower()
+            and os.path.normcase(str(item.get("ExecutablePath") or "")) == os.path.normcase(sys.executable)
         ]
     script_path = str(Path(__file__).resolve()).lower()
     processes = windows_processes_by_name("python.exe") + windows_processes_by_name("pythonw.exe")
@@ -329,7 +366,9 @@ def acquire_windows_mutex(name):
 
 def close_windows_handle(handle):
     if handle and os.name == "nt":
-        ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(handle)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle(handle)
 
 
 def activate_existing_ui():
@@ -648,6 +687,14 @@ class StartupManager:
             )
         script = (
             "$ErrorActionPreference = 'Stop'; "
+            f"$existing = Get-ScheduledTask -TaskName {name} -ErrorAction SilentlyContinue; "
+            "$actionChanged = $false; "
+            "if ($null -ne $existing) { "
+            f"$actionChanged = ($existing.Actions.Execute -ne {executable}) -or "
+            f"($existing.Actions.Arguments -ne {arguments}) -or "
+            f"($existing.Actions.WorkingDirectory -ne {working_directory}); "
+            f"if ($actionChanged -and $existing.State -eq 'Running') {{ Stop-ScheduledTask -TaskName {name} }}; "
+            "}; "
             "$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; "
             f"$action = New-ScheduledTaskAction -Execute {executable} -Argument {arguments} "
             f"-WorkingDirectory {working_directory}; "
@@ -657,7 +704,8 @@ class StartupManager:
             "-StartWhenAvailable -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) "
             "-ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew; "
             f"Register-ScheduledTask -TaskName {name} -Action $action -Trigger $trigger -Principal $principal "
-            "-Settings $settings -Description 'Starts and supervises the FRP client daemon.' -Force | Out-Null; "
+            "-Settings $settings -Description 'Restores configured RDP, SSH and private file services.' -Force | Out-Null; "
+            f"if ($actionChanged) {{ Start-ScheduledTask -TaskName {name} }}; "
             + remove_legacy
         )
         code, stdout, stderr = self._powershell(script, timeout=30)
@@ -824,12 +872,13 @@ class FrpcDaemon:
         self.log = log
         self.persist_allocations = persist_allocations
         self.run_monitor = run_monitor
-        self.enabled = False
+        self.enabled = bool(config.get("local_client", {}).get("enabled", True)) if run_monitor else False
         self.process = None
         self.lock = threading.Lock()
         self.control_lock = threading.Lock()
         self.allocate_on_next_launch = False
         self.blocked_ports = set()
+        self.settings_snapshot = self.service_settings(config)
         self.thread = None
         if run_monitor:
             self.thread = threading.Thread(target=self._loop, daemon=True)
@@ -841,6 +890,33 @@ class FrpcDaemon:
 
     def process_snapshot(self):
         return windows_processes_by_name("frpc.exe")
+
+    @staticmethod
+    def service_settings(config):
+        return json.dumps({"local_client": config.get("local_client", {}),
+                           "extra_proxies": config.get("extra_proxies", [])}, sort_keys=True)
+
+    def reload_service_settings(self):
+        fresh = load_config()
+        snapshot = self.service_settings(fresh)
+        if snapshot == self.settings_snapshot:
+            return
+        desired = fresh.get("local_client", {}).get("enabled", True)
+        if desired:
+            validated_local_client(fresh)
+            validated_extra_proxies(fresh)
+        self.stop_process(self.process)
+        self.process = None
+        for pid in self.managed_pids():
+            error = self.terminate_pid(pid, allow_elevation=False)
+            if error:
+                raise RuntimeError(error)
+        self.config = fresh
+        self.enabled = bool(desired)
+        self.settings_snapshot = snapshot
+        self.blocked_ports.clear()
+        self.allocate_on_next_launch = False
+        self.log("Saved RDP/SSH configuration changed; restarting the managed tunnel.")
 
     def managed_processes(self, processes=None):
         if os.name != "nt":
@@ -994,6 +1070,8 @@ class FrpcDaemon:
         content = f'''serverAddr = {toml_string(local["server_addr"])}
 serverPort = {local["server_port"]}
 
+loginFailExit = false
+
 auth.method = "token"
 auth.token = {toml_string(local["token"])}
 
@@ -1032,8 +1110,8 @@ service = {toml_string(proxy["service"])}
             self.start_background_daemon()
             return
         with self.lock:
-            self.enabled = True
-            self.allocate_on_next_launch = True
+            self.enabled = bool(self.config.get("local_client", {}).get("enabled", True))
+            self.allocate_on_next_launch = False
             self.blocked_ports.clear()
         self.log("Local frpc monitor enabled.")
 
@@ -1099,12 +1177,46 @@ service = {toml_string(proxy["service"])}
                     errors.append(error)
         return errors
 
+    def restart_tunnel_daemon(self):
+        """Apply saved settings with current code, without stopping the file supervisor."""
+        with self.control_lock:
+            for item in frp_daemon_processes():
+                pid = int(item.get("ProcessId") or 0)
+                if pid and pid != os.getpid():
+                    error = self.terminate_pid(pid, allow_elevation=False)
+                    if error:
+                        raise RuntimeError(error)
+            for pid in self.managed_pids():
+                error = self.terminate_pid(pid, allow_elevation=False)
+                if error:
+                    raise RuntimeError(error)
+            process = subprocess.Popen(
+                application_command("--daemon"), cwd=str(PROJECT_DIR),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            threading.Thread(target=process.wait, daemon=True).start()
+            self.log(f"RDP/SSH daemon restarted with saved settings (pid {process.pid}).")
+
     def terminate_pid(self, pid, allow_elevation):
         pid = int(pid)
-        code, stdout, stderr = run_command(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=8)
-        if code == 0:
+        try:
+            process = psutil.Process(pid)
+            children = process.children(recursive=True)
+            process.kill()
+            for child in children:
+                try:
+                    child.kill()
+                except psutil.NoSuchProcess:
+                    pass
+            _, alive = psutil.wait_procs([process, *children], timeout=5)
+            if alive:
+                return f"PID {pid}: processes did not exit: {', '.join(str(item.pid) for item in alive)}"
             return ""
-        first_error = stderr or stdout or f"taskkill exited with code {code}"
+        except psutil.NoSuchProcess:
+            return ""
+        except (psutil.AccessDenied, OSError) as exc:
+            first_error = str(exc)
         if not allow_elevation or os.name != "nt":
             return f"PID {pid}: {first_error}"
 
@@ -1159,9 +1271,7 @@ service = {toml_string(proxy["service"])}
 
         auto_allocate = bool(self.config.get("local_client", {}).get("auto_allocate_remote_port", False))
         if auto_allocate:
-            self.config.setdefault("local_client", {})["remote_port"] = None
-            if self.persist_allocations:
-                self.save_allocation(None)
+            self.log("Keeping the allocated remote port for the next connection.")
         self.log("Local frpc stopped.")
         return True, ""
 
@@ -1179,6 +1289,10 @@ service = {toml_string(proxy["service"])}
         if self.run_monitor:
             try:
                 self.config = load_config()
+                self.settings_snapshot = self.service_settings(self.config)
+                if not self.config.get("local_client", {}).get("enabled", True):
+                    self.enabled = False
+                    return None
             except (OSError, json.JSONDecodeError) as exc:
                 self.log(f"Unable to reload config: {exc}")
                 return None
@@ -1255,16 +1369,24 @@ service = {toml_string(proxy["service"])}
             time.sleep(3)
 
     def _monitor_once(self):
+        if self.run_monitor:
+            self.reload_service_settings()
         with self.lock:
             enabled = self.enabled
             process = self.process
 
+        if not enabled:
+            self.stop_process(process)
+            self.process = None
+            for pid in self.managed_pids():
+                error = self.terminate_pid(pid, allow_elevation=False)
+                if error:
+                    raise RuntimeError(error)
+            return
+
         if enabled:
             if process is not None and process.poll() is not None:
                 self.log(f"frpc exited with code {process.returncode}; restarting.")
-                if self.config.get("local_client", {}).get("auto_allocate_remote_port", False):
-                    self.config.setdefault("local_client", {})["remote_port"] = None
-                    self.allocate_on_next_launch = True
                 with self.lock:
                     self.process = None
                 process = None
@@ -1407,7 +1529,7 @@ class FrpUi:
 
         self.server_text = StringVar(value="Server: loading...")
         self.local_text = StringVar(value="Local frpc: stopped")
-        self.startup_text = StringVar(value="frpc daemon at sign-in: checking...")
+        self.startup_text = StringVar(value="Service supervisor at sign-in: checking...")
         self.rdp_session_text = StringVar(value="RDP session: checking...")
         self.token_text = StringVar(value=self.mask_token())
         self.frps_version_text = StringVar(value="frps: checking...")
@@ -1418,6 +1540,7 @@ class FrpUi:
         self.local_status_refreshing = False
         self.version_refreshing = False
         self.settings_window = None
+        self.files_window = None
         self.config_editor_window = None
         self.config_editor_text = None
         self.tick_count = 0
@@ -1454,6 +1577,7 @@ class FrpUi:
             font=self.font_title,
         ).pack(side=LEFT, anchor="w")
         self._action_button(header, "Settings", self.open_settings, "secondary").pack(side=RIGHT, anchor="e")
+        self._action_button(header, "Files", self.open_files, "accent").pack(side=RIGHT, padx=(0, 8))
         Label(
             header,
             text="Dashboard v2",
@@ -1551,6 +1675,12 @@ class FrpUi:
             self.root.after(100, self.open_settings)
             self.root.after(7000, self.smoke_report_and_close)
 
+    def open_files(self):
+        if self.files_window is not None and self.files_window.window.winfo_exists():
+            self.files_window.window.lift()
+            return
+        self.files_window = FilesWindow(self, PROJECT_DIR, application_command, load_config, save_config)
+
     def open_settings(self):
         if self.settings_window is not None and self.settings_window.winfo_exists():
             self.settings_window.deiconify()
@@ -1601,7 +1731,7 @@ class FrpUi:
         version_actions.pack(fill=X, padx=14, pady=(0, 14))
         self._action_button(version_actions, "Check updates", self.refresh_versions_async, "accent").pack(side=LEFT)
 
-        startup = self._card(shell, "frpc daemon startup")
+        startup = self._card(shell, "Background services at sign-in")
         startup.pack(fill=X, pady=(0, 12))
         self._status_label(startup, self.startup_text).pack(fill=X, padx=14, pady=(0, 10))
         startup_actions = Frame(startup, bg=self.COLORS["panel"])
@@ -1812,6 +1942,7 @@ class FrpUi:
         if not self.refresh_lock.acquire(blocking=wait):
             return
         try:
+            generation = getattr(self, "local_action_generation", 0)
             status = self.remote.status()
             line = (
                 f"Server user: {status.get('ssh_user') or '-'}    "
@@ -1827,18 +1958,26 @@ class FrpUi:
             except OSError as exc:
                 rdp_text = f"RDP session status unavailable: {exc}"
             self.post_ui(lambda text=rdp_text: self.rdp_session_text.set(text))
+            clients = self.inventory.clients()
             processes = self.daemon.process_snapshot()
             profile = self.daemon.active_profile(processes)
             local_running = self.daemon.is_running(processes)
-            clients = self.inventory.clients()
             local_active = local_running and proxy_is_online(clients, profile.get("name"), profile.get("remote_port"))
-            self.post_ui(lambda: self.set_clients(clients, local_active, profile, local_running))
+            self.post_ui(lambda: self.apply_client_snapshot(generation, clients, local_active, profile, local_running))
         finally:
             self.refresh_lock.release()
 
+    def apply_client_snapshot(self, generation, clients, local_active, profile, local_running):
+        if generation == getattr(self, "local_action_generation", 0):
+            self.set_clients(clients, local_active, profile, local_running)
+
     def set_clients(self, clients, local_active, profile, local_running):
-        self.local_tunnel_active = local_active
+        self.last_clients = clients
+        self.local_tunnel_active = local_active = bool(local_active and local_running)
         self.client_list.delete(0, END)
+        config = getattr(self, "config", {})
+        tunnel_names = {config.get("local_client", {}).get("name"), self.local_display_name}
+        tunnel_names.update(item.get("name") for item in config.get("extra_proxies", []))
         active_name = profile.get("name")
         if local_running and active_name:
             self.local_proxy_names.add(active_name)
@@ -1849,10 +1988,12 @@ class FrpUi:
         for client in clients:
             name = client.get("name")
             host = str(client.get("hostname") or client.get("name") or "").lower()
-            is_local = host == self.local_hostname or name in self.local_proxy_names
+            is_local = host == self.local_hostname or name in self.local_proxy_names or name in tunnel_names
             service = client.get("service") or proxy_service_label(client.get("name"), client)
             port = client.get("remote_port") or "-"
             status = client.get("status") or "-"
+            if name in tunnel_names and not local_running:
+                status = "disconnected"
             if is_local and name == local_name:
                 status = "connected" if local_active else ("running" if local_running else "disconnected")
                 port = profile.get("remote_port") if local_running else None
@@ -1900,24 +2041,41 @@ class FrpUi:
         threading.Thread(target=self._reconnect_local, daemon=True).start()
 
     def _reconnect_local(self):
-        with self.local_action_lock:
-            if self.daemon.is_running():
-                self.daemon.stop()
-            self.daemon.start()
-        self.post_ui(self.update_local_text_async)
-        self.refresh_async()
+        self._set_local_enabled(True)
 
     def disconnect_local(self):
         threading.Thread(target=self._disconnect_local, daemon=True).start()
 
     def _disconnect_local(self):
-        with self.local_action_lock:
-            self.daemon.stop()
-        self.post_ui(self.update_local_text_async)
-        self.refresh_async()
+        self._set_local_enabled(False)
+
+    def _set_local_enabled(self, enabled):
+        try:
+            with self.local_action_lock:
+                config = load_config()
+                config.setdefault("local_client", {}).update(enabled=enabled, restart_requested_at=time.time_ns())
+                if enabled:
+                    validated_local_client(config)
+                    validated_extra_proxies(config)
+                save_config(config)
+                self.local_action_generation = getattr(self, "local_action_generation", 0) + 1
+                self.local_tunnel_active = False
+                self.config.clear()
+                self.config.update(config)
+                self.daemon.restart_tunnel_daemon()
+                self.apply_persistent_services()
+        except Exception as exc:
+            self.log(f"Local {'reconnect' if enabled else 'disconnect'} failed: {exc}")
+        finally:
+            self.post_ui(self.update_local_text_async)
+            self.refresh_async()
 
     def enable_startup(self):
         threading.Thread(target=self._startup_action, args=("enable",), daemon=True).start()
+
+    def apply_persistent_services(self):
+        """Register the durable user task after saving service configuration."""
+        self.enable_startup()
 
     def disable_startup(self):
         threading.Thread(target=self._startup_action, args=("disable",), daemon=True).start()
@@ -2020,6 +2178,7 @@ class FrpUi:
         self.config_path_text.set(f"Editing: {active_config_path()}")
         self.log("Saved configuration file.")
         self.close_config_editor()
+        self.apply_persistent_services()
         self.refresh_async()
 
     def reload_config_file(self):
@@ -2082,12 +2241,13 @@ class FrpUi:
         threading.Thread(target=self._update_local_text, daemon=True).start()
 
     def _update_local_text(self):
+        generation = getattr(self, "local_action_generation", 0)
         try:
             processes = self.daemon.process_snapshot()
             profile = self.daemon.active_profile(processes)
             managed_running = self.daemon.is_managed_running(processes)
             running = self.daemon.is_running(processes)
-            if self.local_tunnel_active:
+            if running and self.local_tunnel_active:
                 state = "connected"
             elif managed_running:
                 state = "starting"
@@ -2097,10 +2257,18 @@ class FrpUi:
                 state = "stopped"
             port = profile.get("remote_port") or self.config.get("local_client", {}).get("remote_port") or "-"
             text = f"Local frpc: {state}    host: {socket.gethostname()}    remote port: {port}"
+            self.post_ui(lambda: self.apply_client_snapshot(
+                generation, getattr(self, "last_clients", []),
+                self.local_tunnel_active and running, profile, running))
         except Exception as exc:
             text = f"Local frpc: error    host: {socket.gethostname()}    remote port: -"
             self.log(f"Local status check failed: {exc}")
-        self.post_ui(lambda: self._apply_local_text(text))
+        def apply():
+            if generation == getattr(self, "local_action_generation", 0):
+                self._apply_local_text(text)
+            else:
+                self.local_status_refreshing = False
+        self.post_ui(apply)
 
     def _apply_local_text(self, text):
         self.local_text.set(text)
@@ -2146,13 +2314,19 @@ class FrpUi:
         self.safe_after(1000, self.tick)
 
 
+def service_mutex_name(role):
+    identity = os.path.normcase(str(PROJECT_DIR.resolve()))
+    suffix = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
+    return rf"Local\FRPWindowsUI{role}-{suffix}"
+
+
 def run_daemon(config):
     def log(text):
         daemon_log(config, text)
         if sys.stdout is not None:
             print(time.strftime("%Y-%m-%d %H:%M:%S"), text, flush=True)
 
-    mutex, already_running = acquire_windows_mutex(r"Local\FRPWindowsUIDaemon")
+    mutex, already_running = acquire_windows_mutex(service_mutex_name("Daemon"))
     if already_running:
         close_windows_handle(mutex)
         log("Another frpc daemon instance is already running.")
@@ -2192,25 +2366,72 @@ def start_wsl_services(config):
             daemon_log(config, f"WSL service {service} in {distribution} is ready.")
 
 
+def maintain_wsl_services(config):
+    startup = config.get("startup", {})
+    distribution = str(startup.get("wsl_distribution") or "").strip()
+    if not distribution:
+        return
+    for service in startup.get("wsl_services", []):
+        service = str(service).strip()
+        if not service:
+            continue
+        code, _, _ = run_command(
+            ["wsl.exe", "-d", distribution, "--exec", "systemctl", "is-active", "--quiet", service], timeout=15)
+        if code:
+            start_wsl_services({**config, "startup": {**startup, "wsl_services": [service]}})
+
+
+class ServiceSupervisor:
+    def __init__(self):
+        self.last_dependencies = 0
+        self.next_files_attempt = 0
+
+    def tick(self, config):
+        # Keep each subsystem independent: missing WinFsp must not stop RDP/SSH.
+        if not frp_daemon_processes():
+            process = subprocess.Popen(application_command("--daemon"), cwd=str(PROJECT_DIR),
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL,
+                                       creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            threading.Thread(target=process.wait, daemon=True).start()
+            daemon_log(config, "RDP/SSH daemon started or recovered.")
+        now = time.monotonic()
+        if now - self.last_dependencies >= 30:
+            self.last_dependencies = now
+            maintain_wsl_services(config)
+        settings = config.get("files", {})
+        configured = bool(settings.get("shares") or settings.get("mounts"))
+        desired = configured and settings.get("auto_start", True)
+        manager = FileManager(config, PROJECT_DIR, application_command)
+        if manager.is_running():
+            status = manager.status()
+            changed = status.get("config_signature") != file_settings_signature(config)
+            if (not desired or changed) and status.get("state") != "draining":
+                manager.stop()
+                daemon_log(config, "Draining file services before applying saved configuration.")
+        elif desired and now >= self.next_files_attempt:
+            self.next_files_attempt = now + 15
+            try:
+                manager.start()
+                daemon_log(config, "File-sharing daemon started or recovered.")
+            except (ValueError, OSError, RuntimeError) as exc:
+                daemon_log(config, f"File services will retry: {exc}")
+
+
 def run_supervisor(config):
-    mutex, already_running = acquire_windows_mutex(r"Local\FRPWindowsUIDaemonSupervisor")
+    mutex, already_running = acquire_windows_mutex(service_mutex_name("Supervisor"))
     if already_running:
         close_windows_handle(mutex)
         return
 
     try:
-        start_wsl_services(config)
-        command = application_command("--daemon")
+        supervisor = ServiceSupervisor()
         while True:
-            process = subprocess.Popen(
-                command,
-                cwd=str(PROJECT_DIR),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            exit_code = process.wait()
-            daemon_log(config, f"frpc daemon exited with code {exit_code}; restarting in 5 seconds.")
+            try:
+                config = load_config()
+                supervisor.tick(config)
+            except Exception as exc:
+                daemon_log(config, f"Service supervisor will retry: {exc}")
             time.sleep(5)
     finally:
         close_windows_handle(mutex)
@@ -2295,9 +2516,41 @@ def main():
     parser.add_argument("--check", action="store_true", help="validate config, SSH status, startup entry, and frpc config")
     parser.add_argument("--check-auto-port", action="store_true", help="validate remote port auto-allocation")
     parser.add_argument("--smoke-test", action="store_true", help="open the UI briefly, then close it automatically")
+    parser.add_argument("--files-daemon", action="store_true", help="run private WebDAV shares and mounts")
+    parser.add_argument("--files-start", action="store_true", help="start file sharing in the background")
+    parser.add_argument("--files-stop", action="store_true", help="drain uploads and stop file sharing")
+    parser.add_argument("--force", action="store_true", help="with --files-stop: stop without waiting for uploads; preserve cache")
+    parser.add_argument("--files-status", action="store_true", help="show file sharing status")
+    parser.add_argument("--files-check", action="store_true", help="check dependencies and generated file tunnel config")
     args = parser.parse_args()
 
     config = load_config()
+    if any((args.files_daemon, args.files_start, args.files_stop, args.files_status, args.files_check)):
+        manager = FileManager(config, PROJECT_DIR, application_command)
+        try:
+            if args.files_daemon:
+                manager.run()
+            elif args.files_start:
+                config.setdefault("files", {})["auto_start"] = True
+                save_config(config)
+                code, _, error = StartupManager(config).enable()
+                if code:
+                    raise RuntimeError(error or "Unable to register the service supervisor")
+                print(manager.start())
+            elif args.files_stop:
+                config.setdefault("files", {})["auto_start"] = False
+                save_config(config)
+                print(manager.stop(force=args.force))
+            elif args.files_status:
+                print(json.dumps(manager.status(), indent=2))
+            else:
+                if manager.is_running():
+                    raise ValueError("Stop file sharing before checking configuration")
+                manager.prepare()
+                print("File sharing dependencies and FRP configuration: OK")
+        except (ValueError, RuntimeError, OSError) as exc:
+            parser.exit(1, f"File sharing: {exc}\n")
+        return
     if args.check or args.check_auto_port:
         raise SystemExit(run_check(config, check_auto_port=args.check_auto_port))
     if args.supervisor:

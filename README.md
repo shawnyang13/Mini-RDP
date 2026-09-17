@@ -367,12 +367,35 @@ python -m unittest discover -s .\manage -v
 
 ### Manager 实例隔离与运行状态
 
+- 旧版 `known_clients` 已不再读取，可从私有配置中删除；远程客户端由 frps Dashboard 动态发现，本地客户端由配置与进程状态识别。
+
 - Manager 根据 `frpc_path` 与 `config_path` 识别自己的 frpc 实例。其他实例不会阻止本实例启动，也不会被当作本实例正在运行。
-- 默认断开只停止本实例。旧配置若包含 `"stop_all_frpc_on_disconnect": true`，仍会停止所有 frpc；建议改为 `false`。
+- UI 的 Disconnect / Reconnect 只重启本项目的 RDP/SSH daemon 并应用已保存配置，不停止文件服务或其他目录的 frpc。
+- 后台锁按项目目录隔离，源码版与打包版不会互相阻止启动。不同目录使用独立配置；同时连接同一 frps 时须使用不同代理名称与远程端口。
+- 本地进程停止后，状态栏和该进程管理的客户端行同步显示断开，不等待远端 Dashboard 清除旧在线记录。
 - 在线判断要求 Dashboard 返回的代理名称、远程端口和在线状态一致。Dashboard 禁用或不可用时，仅显示进程运行状态，不据此确认代理在线；代理在线也不代表 RDP 登录已验证。
 - 自动分配端口保存在生成的 TOML 旁边，例如 `runtime/frpc-ui.state.json`，不再回写用户 JSON 配置。状态按服务器地址、服务器端口和代理名称匹配，并检查端口是否在当前范围内。
 - 生成的 TOML 使用 UTF-8，支持中文路径及字符串转义；配置和状态文件均通过临时文件替换，避免读取到写入一半的内容。
 - 回归测试中的 TOML 解析检查需要 Python 3.11 或更高版本。
+
+## 私有文件夹共享（WebDAV / P2P 优先）
+
+Manager 的 **Files** 窗口支持把本地目录共享给另一台电脑，并在访问端挂载为 `Z:` 等网络盘。
+使用 XTCP 点对点连接，建立连接超时后自动回退到 STCP，经 frps 中转。文件功能使用独立进程，不要求启动 RDP。
+
+共享端需要 rclone，挂载端还需要 WinFsp。安装、界面操作、双端配置及缓存恢复说明见：
+[文件夹共享与网络盘指南](docs/file-sharing.md)。
+
+## 持久配置与服务自动恢复
+
+- 从配置编辑器或 Files 保存的设置写入私有 JSON，并自动注册当前用户登录后的后台 supervisor；关闭 UI 不影响后台服务。
+- supervisor 持续读取配置，恢复 RDP/SSH daemon 和文件 daemon。文件依赖未就绪时独立重试，不阻断其他服务。
+- RDP 与 `extra_proxies` 中的 SSH 等代理由同一个 frpc 管理。网络恢复后 frpc 自动重连，进程退出后 daemon 重启；已经分配的 RDP 端口保留，发生端口冲突时才尝试重新分配。
+- 修改 RDP/SSH 配置会重启对应隧道；修改文件配置先等待待上传缓存，再重启文件服务。
+- 配置了 WSL 服务时，每 30 秒检查其活动状态并恢复。仅配置 SSH 代理不会安装 SSH 服务端。
+- 手动 Disconnect 会持久保存 `local_client.enabled: false`；Reconnect 重新启用。Files 的 Stop 保存 `files.auto_start: false`，Start 重新启用。
+- 自动启动目前使用用户登录任务；用户尚未登录时的系统级启动需要另行配置，盘符挂载需要用户会话。
+- 从源码切换到 EXE（或更换程序位置）后，保存配置会更新启动任务指向；目标路径变化时会重新启动该任务。保持相同路径时不会因保存而重启整个 supervisor。
 
 ## 上游项目
 
