@@ -27,6 +27,7 @@ class FilesWindow:
         row = Frame(shell, bg=host.COLORS["bg"])
         row.pack(fill="x", pady=10)
         for label, callback in (("Share folder", lambda: self.edit("shares")),
+                                ("Edit", self.edit_selected),
                                 ("Mount remote", lambda: self.edit("mounts")),
                                 ("Copy connection", self.copy_connection), ("Remove", self.remove)):
             host._action_button(row, label, callback, "secondary").pack(side="left", padx=(0, 6))
@@ -82,7 +83,12 @@ class FilesWindow:
         except (ValueError, OSError) as exc:
             messagebox.showerror("Shared folders", str(exc), parent=self.window)
 
-    def edit(self, role):
+    def edit_selected(self):
+        role, item = self.selected()
+        if item is not None:
+            self.edit(role, item)
+
+    def edit(self, role, original=None):
         window = Toplevel(self.window)
         window.title("Share a local folder" if role == "shares" else "Mount a remote folder")
         window.resizable(False, False)
@@ -98,6 +104,8 @@ class FilesWindow:
             defaults.update(path="", port=str(number))
         else:
             defaults.update(share_name="", bind_port=str(number), drive="Z:", fallback_timeout_ms="1000")
+        if original is not None:
+            defaults.update({key: str(original.get(key, value)) for key, value in defaults.items()})
         values = {}
         for index, (key, value) in enumerate(defaults.items()):
             Label(frame, text=key.replace("_", " ").title()).grid(row=index, column=0, sticky="w", pady=5)
@@ -110,7 +118,7 @@ class FilesWindow:
                     if folder:
                         values["path"].set(folder)
                 self.host._action_button(frame, "Browse", browse, "secondary").grid(row=index, column=2)
-        read_only = BooleanVar(value=False)
+        read_only = BooleanVar(value=bool(original and original.get("read_only", False)))
         Checkbutton(frame, text="Read only", variable=read_only).grid(row=len(defaults), column=1, sticky="w")
 
         def paste():
@@ -125,14 +133,21 @@ class FilesWindow:
 
         def save():
             try:
-                item = {key: variable.get() for key, variable in values.items()}
+                item = dict(original or {})
+                item.update({key: variable.get() for key, variable in values.items()})
                 for key in ("port", "bind_port", "fallback_timeout_ms"):
                     if key in item:
                         item[key] = int(item[key])
                 item["read_only"] = read_only.get()
                 fresh = self.load_config()
-                fresh.setdefault("files", {}).setdefault(role, []).append(item)
-                fresh["files"]["auto_start"] = True
+                entries = fresh.setdefault("files", {}).setdefault(role, [])
+                if original is None:
+                    entries.append(item)
+                else:
+                    index = next((i for i, entry in enumerate(entries) if entry["name"] == original["name"]), None)
+                    if index is None or entries[index] != original:
+                        raise ValueError("Share configuration changed; reopen the editor")
+                    entries[index] = item
                 self.persist(fresh)
                 window.destroy()
             except (ValueError, OSError, RuntimeError) as exc:

@@ -1,5 +1,7 @@
 # FRP Windows RDP 一键部署包
 
+默认 RDP、SSH、Share FILE 的初始化、端口范围和编辑方式见 [WFH 默认服务](docs/default-services.md)。
+
 ## 打包 WFH.exe
 
 打包相关文件统一位于 `package` 目录。安装 PyInstaller 后运行：

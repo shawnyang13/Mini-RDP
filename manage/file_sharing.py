@@ -87,7 +87,7 @@ def validate_files(config, root):
                 ports.add(number)
                 if role == "shares":
                     folder = Path(required(item, "path"))
-                    if not folder.is_absolute() or not folder.is_dir():
+                    if not folder.is_absolute() or (not folder.is_dir() and not item.get("create_directory", False)):
                         raise ValueError("path must be an existing absolute local directory")
                     item["path"] = str(folder.resolve())
                     # Never expose this application's credentials or upload cache.
@@ -320,6 +320,12 @@ class FileManager:
 
     def prepare(self):
         files = validate_files(self.config, self.root)
+        for share in files["shares"]:
+            if share.get("create_directory", False):
+                folder = Path(share["path"])
+                if not Path(folder.anchor).is_dir():
+                    raise ValueError(f"Share drive is unavailable: {folder.anchor}; edit the share path in Shared folders")
+                folder.mkdir(parents=True, exist_ok=True)
         if not files["shares"] and not files["mounts"]:
             raise ValueError("Add a shared folder or remote mount first")
         rclone = self.executable(files["rclone_path"])

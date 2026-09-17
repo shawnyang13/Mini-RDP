@@ -81,6 +81,38 @@ def load_config():
         return json.load(f)
 
 
+def initialize_service_defaults(config):
+    """Persist installation defaults once; never resurrect deleted/disabled services."""
+    before = json.dumps(config, sort_keys=True)
+    local = config.setdefault("local_client", {})
+    for key, value in {"enabled": True, "name": "auto", "local_port": 3389,
+                       "auto_allocate_remote_port": True, "remote_port_range": [63380, 63390],
+                       "remote_port": None, "auto_restart": True}.items():
+        local.setdefault(key, value)
+    if not config.get("service_defaults_initialized"):
+        proxies = config.setdefault("extra_proxies", [])
+        if not any(proxy_service_label(p.get("name"), p) == "SSH" for p in proxies):
+            proxies.append({"name": "auto", "service": "SSH", "type": "tcp",
+                            "enabled": True, "local_ip": "127.0.0.1", "local_port": 22,
+                            "auto_allocate_remote_port": True,
+                            "remote_port_range": [6000, 6010], "remote_port": None})
+        files = config.setdefault("files", {})
+        files.setdefault("auto_start", True)
+        files.setdefault("mounts", [])
+        if not files.get("shares"):
+            host = re.sub(r"[^a-z0-9_-]", "-", socket.gethostname().lower()).strip("-_") or "host"
+            used_ports = {item.get("bind_port") for item in files["mounts"]}
+            share_port = next(port for port in range(18780, 19000) if port not in used_ports)
+            files["shares"] = [{"name": host[:38] + "-share", "path": r"D:\WFH-Share",
+                                "create_directory": True, "port": share_port, "username": "wfh",
+                                "password": secrets.token_urlsafe(24),
+                                "secret_key": secrets.token_urlsafe(32), "read_only": False}]
+        config["service_defaults_initialized"] = True
+    if json.dumps(config, sort_keys=True) != before:
+        save_config(config)
+    return config
+
+
 def save_config(config):
     remote = config.get("remote_server") if isinstance(config, dict) else None
     local = config.get("local_client") if isinstance(config, dict) else None
@@ -439,7 +471,7 @@ def require_port_range(mapping, key):
 def validated_local_client(config):
     local = config.get("local_client", {})
     raw_name = str(local.get("name", "auto")).strip()
-    name = f"{socket.gethostname().lower()}-rdp" if raw_name.lower() == "auto" else require_text(local, "name")
+    name = f"{socket.gethostname()}-RDP" if raw_name.lower() == "auto" else require_text(local, "name")
     auto_allocate = bool(local.get("auto_allocate_remote_port", False))
     remote_port = optional_port(local, "remote_port")
     remote_range = require_port_range(local, "remote_port_range") if auto_allocate else None
@@ -483,17 +515,28 @@ def validated_extra_proxies(config):
         section = f"extra_proxies[{index}]"
         if not isinstance(proxy, dict):
             raise ValueError(f"{section} must be an object")
+        if not proxy.get("enabled", True):
+            continue
+        service = proxy_service_label(proxy.get("name"), proxy)
+        name = require_text(proxy, "name", section)
+        if name.lower() == "auto":
+            name = f"{socket.gethostname()}-{service}"
+        auto = bool(proxy.get("auto_allocate_remote_port", False))
+        remote_port = optional_port(proxy, "remote_port") if auto else require_port(proxy, "remote_port", section)
+        remote_range = require_port_range(proxy, "remote_port_range") if auto else None
         proxy_type = str(proxy.get("type", "tcp")).strip().lower()
         if proxy_type != "tcp":
             raise ValueError(f"{section}.type must be tcp")
         validated.append(
             {
-                "name": require_text(proxy, "name", section),
+                "name": name,
                 "type": proxy_type,
                 "local_ip": str(proxy.get("local_ip", "127.0.0.1")).strip() or "127.0.0.1",
                 "local_port": require_port(proxy, "local_port", section),
-                "remote_port": require_port(proxy, "remote_port", section),
-                "service": proxy_service_label(proxy.get("name"), proxy),
+                "remote_port": remote_port,
+                "auto_allocate_remote_port": auto,
+                "remote_port_range": remote_range,
+                "service": service,
             }
         )
     return validated
@@ -878,6 +921,8 @@ class FrpcDaemon:
         self.control_lock = threading.Lock()
         self.allocate_on_next_launch = False
         self.blocked_ports = set()
+        self.extra_blocked_ports = {}
+        self.extra_allocations = {}
         self.settings_snapshot = self.service_settings(config)
         self.thread = None
         if run_monitor:
@@ -915,6 +960,8 @@ class FrpcDaemon:
         self.enabled = bool(desired)
         self.settings_snapshot = snapshot
         self.blocked_ports.clear()
+        self.extra_blocked_ports.clear()
+        self.extra_allocations.clear()
         self.allocate_on_next_launch = False
         self.log("Saved RDP/SSH configuration changed; restarting the managed tunnel.")
 
@@ -1058,9 +1105,46 @@ class FrpcDaemon:
             except subprocess.TimeoutExpired:
                 process.kill()
 
+    def allocated_extra_proxies(self):
+        proxies = validated_extra_proxies(self.config)
+        reserved = {validated_local_client(self.config)["remote_port"]}
+        reserved.update(p["remote_port"] for p in proxies if not p["auto_allocate_remote_port"])
+        for proxy in proxies:
+            if not proxy["auto_allocate_remote_port"]:
+                continue
+            name = proxy["name"]
+            start, end = proxy["remote_port_range"]
+            blocked = self.extra_blocked_ports.setdefault(name, set())
+            used = RemoteServer(self.config).used_ports(start, end) | reserved
+            preferred = self.extra_allocations.get(name, proxy["remote_port"])
+            candidates = list(range(start, end + 1))
+            if preferred in candidates:
+                candidates.remove(preferred)
+                candidates.insert(0, preferred)
+            available = [p for p in candidates if p not in used]
+            chosen = next((p for p in available if p not in blocked), None)
+            if chosen is None and available:
+                blocked.clear()
+                chosen = available[0]
+            if chosen is None:
+                raise RuntimeError(f"{name}: no free remote port in {start}-{end}")
+            proxy["remote_port"] = chosen
+            self.extra_allocations[name] = chosen
+            reserved.add(chosen)
+            self.log(f"{name}: allocated remote port {chosen}.")
+        return proxies
+
+    def extra_proxies_online(self):
+        proxies = validated_extra_proxies(self.config)
+        if not proxies:
+            return True
+        clients = ClientInventory(self.config).clients()
+        return all(proxy_is_online(clients, p["name"], self.extra_allocations.get(p["name"], p["remote_port"]))
+                   for p in proxies)
+
     def write_config(self):
         local = validated_local_client(self.config)
-        extra_proxies = validated_extra_proxies(self.config)
+        extra_proxies = self.allocated_extra_proxies()
         if local["remote_port"] is None:
             raise ValueError("local_client.remote_port must be allocated before writing frpc config")
         config_path = resolve_path(local["config_path"])
@@ -1101,6 +1185,7 @@ remotePort = {proxy["remote_port"]}
 
 [proxies.annotations]
 service = {toml_string(proxy["service"])}
+hostname = {toml_string(socket.gethostname())}
 '''
         atomic_write_text(config_path, content)
         return config_path
@@ -1345,13 +1430,20 @@ service = {toml_string(proxy["service"])}
         while time.time() < deadline:
             if process.poll() is not None:
                 break
-            if self.is_remote_port_active(local["remote_port"]):
+            if self.is_remote_port_active(local["remote_port"]) and self.extra_proxies_online():
                 self.log(f"Proxy {local['name']} is online on remote port {local['remote_port']}.")
                 return process
             time.sleep(1)
         tail = self.log_tail(after=log_start)
         lower_tail = tail.lower()
         if "port not allowed" in lower_tail or "port already used" in lower_tail or "start error" in lower_tail:
+            for name, port in self.extra_allocations.items():
+                if any(name.lower() in line and ("start error" in line or "port already used" in line
+                                                or "port not allowed" in line) for line in lower_tail.splitlines()):
+                    self.extra_blocked_ports.setdefault(name, set()).add(port)
+                    self.log(f"{name}: remote port {port} failed; retrying its configured range.")
+                    self.stop_process(process)
+                    return None
             self.log(f"Remote port {local['remote_port']} failed to start; trying another port.")
             self.blocked_ports.add(int(local["remote_port"]))
             if self.config.get("local_client", {}).get("auto_allocate_remote_port", False):
@@ -1674,6 +1766,8 @@ class FrpUi:
         if smoke_test:
             self.root.after(100, self.open_settings)
             self.root.after(7000, self.smoke_report_and_close)
+        else:
+            self.apply_persistent_services()
 
     def open_files(self):
         if self.files_window is not None and self.files_window.window.winfo_exists():
@@ -2084,6 +2178,13 @@ class FrpUi:
         code, stdout, stderr = self.startup.enable() if action == "enable" else self.startup.disable()
         if code:
             self.log(stderr or f"Startup {action} failed.")
+            if action == "enable" and not frp_supervisor_processes():
+                process = subprocess.Popen(application_command("--supervisor"), cwd=str(PROJECT_DIR),
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL,
+                                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                threading.Thread(target=process.wait, daemon=True).start()
+                self.log("Service supervisor started for this session; sign-in registration failed.")
         else:
             self.log(stdout or f"Startup {action} completed.")
         self.update_startup_text_async()
@@ -2525,6 +2626,8 @@ def main():
     args = parser.parse_args()
 
     config = load_config()
+    if not any((args.smoke_test, args.check, args.check_auto_port, args.files_status, args.files_check)):
+        config = initialize_service_defaults(config)
     if any((args.files_daemon, args.files_start, args.files_stop, args.files_status, args.files_check)):
         manager = FileManager(config, PROJECT_DIR, application_command)
         try:

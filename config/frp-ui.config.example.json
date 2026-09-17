@@ -33,7 +33,19 @@
     "auto_restart": true,
     "stop_all_frpc_on_disconnect": false
   },
-  "extra_proxies": [],
+  "extra_proxies": [
+    {
+      "name": "auto",
+      "service": "SSH",
+      "enabled": true,
+      "type": "tcp",
+      "local_ip": "127.0.0.1",
+      "local_port": 22,
+      "auto_allocate_remote_port": true,
+      "remote_port_range": [6000, 6010],
+      "remote_port": null
+    }
+  ],
   "files": {
     "rclone_path": ".\\tools\\rclone.exe",
     "auto_start": true,
