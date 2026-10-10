@@ -8,6 +8,7 @@ import queue
 import re
 import secrets
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -25,6 +26,8 @@ from tkinter import font as tkfont
 from file_sharing import FileManager, settings_signature as file_settings_signature
 from files_ui import FilesWindow
 from service_icons import ServiceIcons
+from ssh_password import password_login, needs_password_fallback
+from ssh_dialog import ask_ssh
 from instance_session import InstanceSession, InstanceBusy
 
 if os.name == "nt":
@@ -811,7 +814,12 @@ class RemoteServer:
         return args
 
     def ssh(self, command, timeout=10):
-        return run_command(self.ssh_base_args() + [command], timeout=timeout)
+        if shutil.which("ssh") is None:
+            return password_login.run(self.config.get("remote_server", {}), command, timeout)
+        code, stdout, stderr = run_command(self.ssh_base_args() + [command], timeout=timeout)
+        if needs_password_fallback(code, stderr):
+            return password_login.run(self.config.get("remote_server", {}), command, timeout)
+        return code, stdout, stderr
 
     def service_command(self, action):
         remote = self.config.get("remote_server", {})
@@ -1678,6 +1686,8 @@ class FrpUi:
         self.ui_queue = queue.Queue()
         self.refresh_lock = threading.Lock()
         self.local_action_lock = threading.Lock()
+        if not smoke_test:
+            password_login.prompt = self.request_ssh_input
 
         root.title("WFH")
         if ICON_PATH.exists():
@@ -1994,6 +2004,7 @@ class FrpUi:
         return button
 
     def close(self):
+        password_login.prompt = None
         self.closed = True
         if self.config_editor_window is not None:
             self.close_config_editor()
@@ -2022,6 +2033,45 @@ class FrpUi:
             self.root.after(delay_ms, callback)
         except (RuntimeError, TclError):
             self.closed = True
+
+    def request_ssh_input(self, kind, payload):
+        done = threading.Event()
+        result = []
+
+        def show():
+            try:
+                if not self.closed:
+                    wizard = getattr(self, "setup_window", None)
+                    parent = wizard.window if wizard is not None else (self.settings_window or self.root)
+                    result.append(ask_ssh(parent, kind, payload))
+            finally:
+                done.set()
+
+        self.post_ui(show)
+        while not done.wait(0.1):
+            if self.closed:
+                return None
+        return result[0] if result else None
+
+
+    def retry_ssh_login(self):
+        def retry():
+            password_login.reset()
+            code, _, error = self.remote.ssh("true")
+            self.log(error if code else "SSH login succeeded.")
+            self.refresh_async(wait=False)
+        threading.Thread(target=retry, daemon=True).start()
+
+
+    def forget_ssh_password(self):
+        def forget():
+            try:
+                password_login.forget(self.config.get("remote_server", {}))
+                self.log("Saved SSH password removed. Use SSH login to sign in again.")
+            except (OSError, ValueError) as exc:
+                self.log(f"Unable to remove SSH password: {exc}")
+        threading.Thread(target=forget, daemon=True).start()
+
 
     def post_ui(self, callback):
         if not self.closed:
