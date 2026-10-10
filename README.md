@@ -8,6 +8,7 @@
 
 ```powershell
 python -m pip install pyinstaller
+python -m pip install -r .\manage\requirements.txt
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\package\build-wfh.ps1
 ```
 
@@ -19,9 +20,32 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\package\build-wfh.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\package\build-wfh.ps1 -IncludeLocalConfig
 ```
 
+`-IncludeLocalConfig` 优先复制项目中的 `config\frp-ui.config.json`，不存在时兼容根目录的旧版 `frp-ui.config.json`；两处均不存在时会在构建前报错。不加此参数会保留 `package\dist\config` 中已有的私有配置。
+
+需要在现有 WFH 运行期间准备新版时，可添加 `-OutputDirectory package\dist-next`，将产物输出到另一个目录。升级时退出原目录的前后台进程，仅替换 EXE 并保留原 `config`；首次设置的自动启用功能需要运行新版才能生效。
+
+打包程序运行时只使用 EXE 旁的 `config\frp-ui.config.json`。正式配置缺失时，首次正常启动在该位置生成默认配置，不读取 `frp-ui.config-back.json` 等备份，也不回退到源码目录。若源码版仍在运行，需先停用其启动任务并停止后台再切换；同目录后台不妨碍重新打开 UI。
+
 构建时关闭确认、前后台单实例及切换目录的行为见 [WFH 单实例说明](docs/wfh-single-instance.md)。
 
 应用图标为 `package\assets\wfh-app-logo.png`。
+
+## 新 Windows 首次启动
+
+双击 `WFH.exe`，缺少配置时会自动打开“连接设置”；以后统一从 **Settings → 连接设置** 进入：
+
+1. 填写服务器实际 IP/域名、FRP 端口和服务器现有的 `auth.token`，再填写 SSH 账号。Token 由服务器管理员提供，与 SSH 密码不同；没有可用密钥时，检查连接会弹窗输入 SSH 密码。
+2. 下载与服务器版本一致的 Windows FRP 包，解压后选择 `frpc.exe`，确认服务器允许的 RDP 公网端口范围。WSL 不是必需项。
+3. 点击“检查并保存连接”。若启用本机 RDP 隧道，程序会检测 Windows 版本、远程桌面开关、服务、端口监听和防火墙；需要设置时弹出 UAC 管理员授权，自动允许远程桌面、启用系统入站规则并设置服务自动启动。也可单独点击“一键启用远程桌面”。设置只需一次，检查并确认监听后才完成连接设置；必要时重启服务会断开已有 RDP 会话。
+4. 检查还会列出缺项、FRP 端口可达性、SSH 登录和空闲端口；通过后启用后台和登录启动。FRP Token 在实际隧道建立时验证，端口可达不代表认证成功。
+
+Windows 家庭版无法作为内置 RDP 主机；组策略禁止远程桌面、管理员授权取消或端口仍未监听时，程序显示原因并保留设置窗口。若 Windows 使用自定义 RDP 端口，请在配置编辑器同步 `local_client.local_port`。仅“检查连接”和“保存草稿”不会修改 Windows 系统设置。
+
+连接设置包含“服务器与 SSH”“本机服务”“检查结果”“高级配置”四页。SSH 登录测试和忘记密码使用表单当前填写的账号；高级配置包含 JSON 编辑、重新加载及服务器 Token 管理。JSON 编辑会带入未保存的表单修改，保存后同步回表单并保持草稿状态，统一通过“检查并保存连接”应用。Settings 主页面保留连接入口、版本更新和登录启动管理。
+
+SSH 转发和文件共享可按需勾选。文件共享需要 `rclone.exe`，挂载远端盘符还需要 WinFsp；引导提供官方下载入口。默认共享目录为当前用户目录下的 `WFH-Share`。
+
+“保存草稿”允许稍后继续，不会将未确认的修改应用到后台。首次设置完成前不会自动启动服务或不断尝试连接。已有完整配置仍可直接启动。
 
 本仓库不重新实现 FRP。它使用
 [fatedier/frp](https://github.com/fatedier/frp) 官方二进制，为 Linux 公网服务器和
@@ -60,7 +84,7 @@ Get-Content .\deploy\frp-version.txt
 - Linux 服务器已安装 `curl`、`tar`、`sha256sum` 和 `systemctl`
 - Windows Pro、Enterprise 或其他能够接受 RDP 连接的版本
 - Windows 管理员权限和启用了密码的本地/微软账户
-- Windows 已安装 OpenSSH 客户端，并已配置到 Linux 服务器的 SSH 密钥或 Agent 登录
+- 部署脚本需要 Windows OpenSSH 客户端；打包 UI 可使用 SSH 密钥/Agent 或内置密码登录，服务器须允许对应的登录方式
 - Linux 和 Windows 均能访问 GitHub Release
 - Linux 服务器提供 `ss` 命令（一般由 `iproute2` 软件包安装）
 
@@ -274,8 +298,9 @@ Get-Content .\deploy\frp-version.txt
   仍可能选择同一端口。批量部署时应错开执行，或显式指定不同端口。
 - **离线端口保留**：FRP 服务端无法列出尚未连接的客户端配置。长期离线的旧客户端
   所用端口可能被判断为空闲；需要为这类设备使用 `-RemotePort` 固定保留端口。
-- **SSH 登录**：自动分配使用 `BatchMode=yes`，因此要求密钥或 SSH Agent 登录；
-  只有密码登录时应先配置密钥，或使用 `-RemotePort` 手动指定。
+- **SSH 登录**：PowerShell 部署脚本的自动分配使用 `BatchMode=yes`，要求密钥或 SSH Agent；
+  也可使用 `-RemotePort` 手动指定。WFH 图形界面支持密钥认证失败后弹窗密码登录，
+  并可将密码保存在 Windows 凭据管理器供后台使用，见 [SSH 密码登录](docs/ssh-password-login.md)。
 - **版本一致性**：始终使用同一份 `frp-version.txt`，并先更新 `frps`。不要让两端
   长期运行不同版本。
 - **RDP 主机能力**：Windows 家庭版不能原生作为 RDP 主机；专业版也必须设置账户

@@ -21,7 +21,7 @@ class ServiceDefaultsTests(unittest.TestCase):
         ssh = frp_ui.validated_extra_proxies(config)[0]
         self.assertEqual((local["name"], local["remote_port_range"]), ("MY-PC-RDP", (63380, 63390)))
         self.assertEqual((ssh["name"], ssh["remote_port_range"]), ("MY-PC-SSH", (6000, 6010)))
-        self.assertEqual(config["files"]["shares"][0]["path"], r"D:\WFH-Share")
+        self.assertEqual(config["files"]["shares"][0]["path"], str(Path.home() / "WFH-Share"))
         original = copy.deepcopy(config)
         frp_ui.initialize_service_defaults(config)
         self.assertEqual(config, original)

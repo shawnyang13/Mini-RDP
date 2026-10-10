@@ -20,15 +20,16 @@ import urllib.request
 from pathlib import Path
 from ctypes import wintypes
 import psutil
-from tkinter import BOTH, END, LEFT, RIGHT, TOP, X, Y, Button, Frame, Label, Listbox, PhotoImage, Scrollbar, StringVar, TclError, Text, Tk, Toplevel, messagebox
+from tkinter import BOTH, END, LEFT, RIGHT, TOP, X, Y, Button, Canvas, Frame, Label, Listbox, PhotoImage, Scrollbar, StringVar, TclError, Text, Tk, Toplevel, messagebox
 from tkinter import font as tkfont
 
 from file_sharing import FileManager, settings_signature as file_settings_signature
 from files_ui import FilesWindow
 from service_icons import ServiceIcons
+from instance_session import InstanceSession, InstanceBusy, existing_ui_command
 from ssh_password import password_login, needs_password_fallback
 from ssh_dialog import ask_ssh
-from instance_session import InstanceSession, InstanceBusy, existing_ui_command
+from setup_wizard import SetupWizard, setup_issues, missing as setup_value_missing
 
 if os.name == "nt":
     import winreg
@@ -91,6 +92,10 @@ def initialize_service_defaults(config):
     """Persist installation defaults once; never resurrect deleted/disabled services."""
     before = json.dumps(config, sort_keys=True)
     local = config.setdefault("local_client", {})
+    first_setup = not config.get("setup_pending") and (
+        setup_value_missing(local.get("server_addr")) or setup_value_missing(local.get("token")))
+    if setup_value_missing(local.get("server_addr")) or setup_value_missing(local.get("token")):
+        config["setup_pending"] = True
     for key, value in {"enabled": True, "name": "auto", "local_port": 3389,
                        "auto_allocate_remote_port": True, "remote_port_range": [63380, 63390],
                        "remote_port": None, "auto_restart": True}.items():
@@ -109,11 +114,16 @@ def initialize_service_defaults(config):
             host = re.sub(r"[^a-z0-9_-]", "-", socket.gethostname().lower()).strip("-_") or "host"
             used_ports = {item.get("bind_port") for item in files["mounts"]}
             share_port = next(port for port in range(18780, 19000) if port not in used_ports)
-            files["shares"] = [{"name": host[:38] + "-share", "path": r"D:\WFH-Share",
+            files["shares"] = [{"name": host[:38] + "-share", "path": str(Path.home() / "WFH-Share"),
                                 "create_directory": True, "port": share_port, "username": "wfh",
                                 "password": secrets.token_urlsafe(24),
                                 "secret_key": secrets.token_urlsafe(32), "read_only": False}]
         config["service_defaults_initialized"] = True
+    if first_setup:
+        config.setdefault("files", {})["auto_start"] = False
+        for proxy in config.get("extra_proxies", []):
+            if proxy_service_label(proxy.get("name"), proxy) == "SSH":
+                proxy["enabled"] = False
     if json.dumps(config, sort_keys=True) != before:
         save_config(config)
     return config
@@ -173,6 +183,7 @@ def run_command(args, timeout=10):
             args,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=timeout,
             startupinfo=startupinfo,
         )
@@ -439,7 +450,6 @@ def activate_existing_ui(pids=()):
     return activated
 
 
-
 def open_existing_session(records):
     current_root = os.path.normcase(str(PROJECT_DIR.resolve()))
     foreign = next((record for record in records if record["root"] != current_root), None)
@@ -632,6 +642,8 @@ def application_command(mode):
     if FROZEN:
         return [str(Path(sys.executable).resolve()), mode]
     return [pythonw_path(), str(Path(__file__).resolve()), mode]
+
+
 
 
 class StartupManager:
@@ -1002,6 +1014,8 @@ class FrpcDaemon:
 
     def reload_service_settings(self):
         fresh = load_config()
+        if fresh.get("setup_pending"):
+            return
         snapshot = self.service_settings(fresh)
         if snapshot == self.settings_snapshot:
             return
@@ -1432,7 +1446,10 @@ hostname = {toml_string(socket.gethostname())}
     def _launch(self):
         if self.run_monitor:
             try:
-                self.config = load_config()
+                fresh = load_config()
+                if fresh.get("setup_pending"):
+                    return None
+                self.config = fresh
                 self.settings_snapshot = self.service_settings(self.config)
                 if not self.config.get("local_client", {}).get("enabled", True):
                     self.enabled = False
@@ -1727,6 +1744,8 @@ class FrpUi:
         self.files_window = None
         self.config_editor_window = None
         self.config_editor_text = None
+        self.setup_window = None
+        self.setup_status = StringVar(value="")
         self.tick_count = 0
         self.closed = False
         self.ui_queue = queue.Queue()
@@ -1739,7 +1758,7 @@ class FrpUi:
         if ICON_PATH.exists():
             self.app_icon = PhotoImage(file=str(ICON_PATH))
             root.iconphoto(True, self.app_icon)
-        root.geometry("940x680")
+        root.geometry("940x740")
         root.minsize(820, 600)
         root.configure(bg=self.COLORS["bg"])
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -1775,6 +1794,8 @@ class FrpUi:
         ).pack(side=RIGHT, anchor="e", padx=(0, 8))
 
         actions = Frame(shell, bg=self.COLORS["bg"])
+        Label(shell, textvariable=self.setup_status, bg=self.COLORS["bg"], fg=self.COLORS["text"],
+              justify="left", anchor="w", wraplength=880).pack(fill=X, pady=(0, 10))
         actions.pack(side=TOP, fill=X, pady=(0, 12))
         self._action_button(actions, "Stop", self.stop_frps, "danger").pack(side=LEFT, padx=(0, 8))
         self._action_button(actions, "Restart", self.restart_frps, "success").pack(side=LEFT, padx=(0, 8))
@@ -1840,6 +1861,7 @@ class FrpUi:
 
         self.daemon = FrpcDaemon(config, self.log, run_monitor=False)
         self.local_proxy_names, self.local_display_name = self.daemon.local_identity()
+        self.update_setup_status()
         self.update_startup_text_async()
         self.drain_ui_queue()
         self.tick()
@@ -1847,10 +1869,55 @@ class FrpUi:
         if smoke_test:
             self.root.after(100, self.open_settings)
             self.root.after(7000, self.smoke_report_and_close)
-        else:
+        elif self.configuration_ready():
             self.apply_persistent_services()
+        else:
+            self.root.after(200, self.open_setup)
+
+    def configuration_ready(self):
+        return not self.config.get("setup_pending", False) and not setup_issues(self.config, PROJECT_DIR)
+
+    def update_setup_status(self):
+        issues = setup_issues(self.config, PROJECT_DIR)
+        if issues:
+            self.setup_status.set(f"尚未完成连接设置（{len(issues)} 项）：{issues[0]} 在 Settings → 连接设置查看全部缺项。")
+        elif self.config.get("setup_pending"):
+            self.setup_status.set("配置已保存为草稿。在 Settings → 连接设置 → 检查并保存连接完成设置。")
+        else:
+            self.setup_status.set("连接配置已填写。连接失败时，可通过 Settings → 连接设置 → 检查连接定位原因。")
+
+    def open_setup(self):
+        if self.setup_window is not None and self.setup_window.window.winfo_exists():
+            self.setup_window.window.deiconify()
+            self.setup_window.window.lift()
+            if self.settings_window is not None:
+                self.setup_window.window.grab_set()
+            return
+        if self.config_editor_window is not None:
+            self.close_config_editor()
+        def validate(config):
+            if config.get("local_client", {}).get("enabled", True):
+                validated_local_client(config)
+                validated_extra_proxies(config)
+            if config.get("files", {}).get("auto_start"):
+                from file_sharing import validate_files
+                validate_files(config, PROJECT_DIR)
+        self.setup_window = SetupWizard(self, PROJECT_DIR, active_config_path(), save_config,
+                                        RemoteServer, run_command, validate)
+
+    def apply_setup_config(self, config, connect):
+        self.config.clear()
+        self.config.update(config)
+        self.token_text.set(self.mask_token())
+        self.update_setup_status()
+        if connect:
+            self.apply_persistent_services()
+            self.refresh_async()
 
     def open_files(self):
+        if not self.configuration_ready():
+            self.open_setup()
+            return
         if self.files_window is not None and self.files_window.window.winfo_exists():
             self.files_window.window.lift()
             return
@@ -1868,8 +1935,9 @@ class FrpUi:
         window = Toplevel(self.root)
         self.settings_window = window
         window.title("FRP Manager Settings")
-        window.geometry("580x730")
-        window.resizable(False, False)
+        window.geometry("580x550")
+        window.resizable(True, True)
+        window.minsize(580, 350)
         window.configure(bg=self.COLORS["bg"])
         window.transient(self.root)
         window.protocol("WM_DELETE_WINDOW", self.close_settings)
@@ -1889,13 +1957,35 @@ class FrpUi:
         ).pack(side=LEFT)
         self._action_button(heading, "Close", self.close_settings, "secondary").pack(side=RIGHT)
 
-        config_card = self._card(shell, "Configuration file")
+        viewport = Frame(shell, bg=self.COLORS["bg"])
+        viewport.pack(fill=BOTH, expand=True)
+        canvas = Canvas(viewport, bg=self.COLORS["bg"], highlightthickness=0)
+        scrollbar = Scrollbar(viewport, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=RIGHT, fill=Y)
+        canvas.pack(side=LEFT, fill=BOTH, expand=True)
+        shell = Frame(canvas, bg=self.COLORS["bg"])
+        item = canvas.create_window(0, 0, window=shell, anchor="nw")
+        shell.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(item, width=event.width))
+        self.settings_canvas = canvas
+
+        def scroll_settings(event):
+            if event.widget.winfo_toplevel() != window or not event.delta:
+                return
+            if canvas.yview() != (0.0, 1.0):
+                units = max(1, abs(event.delta) // 120)
+                canvas.yview_scroll(-units if event.delta > 0 else units, "units")
+            return "break"
+        window.bind("<MouseWheel>", scroll_settings)
+
+        config_card = self._card(shell, "连接设置")
         config_card.pack(fill=X, pady=(0, 12))
-        self._status_label(config_card, self.config_path_text).pack(fill=X, padx=14, pady=(0, 10))
+        Label(config_card, text="服务器与 SSH 登录、本机服务、连接检查及高级配置", bg=self.COLORS["panel"],
+              fg=self.COLORS["text"], wraplength=490, justify="left").pack(fill=X, padx=14, pady=(0, 10))
         config_actions = Frame(config_card, bg=self.COLORS["panel"])
         config_actions.pack(fill=X, padx=14, pady=(0, 14))
-        self._action_button(config_actions, "Edit configuration", self.open_config_editor, "accent").pack(side=LEFT, padx=(0, 8))
-        self._action_button(config_actions, "Reload from disk", self.reload_config_file, "secondary").pack(side=LEFT)
+        self._action_button(config_actions, "打开连接设置", self.open_setup, "accent").pack(side=LEFT)
 
         versions = self._card(shell, "Versions and updates")
         versions.pack(fill=X, pady=(0, 12))
@@ -1914,14 +2004,6 @@ class FrpUi:
         self._action_button(startup_actions, "Enable at sign-in", self.enable_startup, "secondary").pack(side=LEFT, padx=(0, 8))
         self._action_button(startup_actions, "Disable at sign-in", self.disable_startup, "secondary").pack(side=LEFT)
 
-        token = self._card(shell, "Security token")
-        token.pack(fill=X)
-        self._status_label(token, self.token_text).pack(fill=X, padx=14, pady=(0, 10))
-        token_actions = Frame(token, bg=self.COLORS["panel"])
-        token_actions.pack(fill=X, padx=14, pady=(0, 14))
-        self._action_button(token_actions, "Generate token", self.generate_token, "secondary").pack(side=LEFT, padx=(0, 8))
-        self._action_button(token_actions, "Upload token", self.upload_token, "accent").pack(side=LEFT)
-
         window.grab_set()
         self.update_startup_text_async()
         self.refresh_versions_async()
@@ -1937,6 +2019,10 @@ class FrpUi:
             window.destroy()
 
     def refresh_versions_async(self):
+        if not self.configuration_ready():
+            self.frps_version_text.set("frps：请先完成连接设置")
+            self.frpc_version_text.set("frpc：在连接设置中选择并检查程序")
+            return
         if self.version_refreshing:
             return
         self.version_refreshing = True
@@ -2050,13 +2136,49 @@ class FrpUi:
         return button
 
     def close(self):
-        password_login.prompt = None
         self.closed = True
+        password_login.prompt = None
         if self.config_editor_window is not None:
             self.close_config_editor()
         if self.settings_window is not None:
             self.close_settings()
         self.root.destroy()
+
+    def request_ssh_input(self, kind, payload):
+        done = threading.Event()
+        result = []
+
+        def show():
+            try:
+                if not self.closed:
+                    wizard = getattr(self, "setup_window", None)
+                    parent = wizard.window if wizard is not None else (self.settings_window or self.root)
+                    result.append(ask_ssh(parent, kind, payload))
+            finally:
+                done.set()
+
+        self.post_ui(show)
+        while not done.wait(0.1):
+            if self.closed:
+                return None
+        return result[0] if result else None
+
+    def retry_ssh_login(self):
+        def retry():
+            password_login.reset()
+            code, _, error = self.remote.ssh("true")
+            self.log(error if code else "SSH login succeeded.")
+            self.refresh_async(wait=False)
+        threading.Thread(target=retry, daemon=True).start()
+
+    def forget_ssh_password(self):
+        def forget():
+            try:
+                password_login.forget(self.config.get("remote_server", {}))
+                self.log("Saved SSH password removed. Use SSH login to sign in again.")
+            except (OSError, ValueError) as exc:
+                self.log(f"Unable to remove SSH password: {exc}")
+        threading.Thread(target=forget, daemon=True).start()
 
     def smoke_report_and_close(self):
         print(f"SMOKE_SERVER={self.server_text.get()}", flush=True)
@@ -2079,45 +2201,6 @@ class FrpUi:
             self.root.after(delay_ms, callback)
         except (RuntimeError, TclError):
             self.closed = True
-
-    def request_ssh_input(self, kind, payload):
-        done = threading.Event()
-        result = []
-
-        def show():
-            try:
-                if not self.closed:
-                    wizard = getattr(self, "setup_window", None)
-                    parent = wizard.window if wizard is not None else (self.settings_window or self.root)
-                    result.append(ask_ssh(parent, kind, payload))
-            finally:
-                done.set()
-
-        self.post_ui(show)
-        while not done.wait(0.1):
-            if self.closed:
-                return None
-        return result[0] if result else None
-
-
-    def retry_ssh_login(self):
-        def retry():
-            password_login.reset()
-            code, _, error = self.remote.ssh("true")
-            self.log(error if code else "SSH login succeeded.")
-            self.refresh_async(wait=False)
-        threading.Thread(target=retry, daemon=True).start()
-
-
-    def forget_ssh_password(self):
-        def forget():
-            try:
-                password_login.forget(self.config.get("remote_server", {}))
-                self.log("Saved SSH password removed. Use SSH login to sign in again.")
-            except (OSError, ValueError) as exc:
-                self.log(f"Unable to remove SSH password: {exc}")
-        threading.Thread(target=forget, daemon=True).start()
-
 
     def post_ui(self, callback):
         if not self.closed:
@@ -2154,6 +2237,10 @@ class FrpUi:
         self.safe_after(max(seconds, 1) * 1000, self.schedule_refresh)
 
     def refresh(self, wait=True):
+        if not self.configuration_ready():
+            self.post_ui(lambda: self.server_text.set("服务器：尚未完成连接设置，点击“连接设置”填写和检查。"))
+            self.post_ui(lambda: self.rdp_session_text.set("RDP 会话：完成连接设置后检测。"))
+            return
         if not self.refresh_lock.acquire(blocking=wait):
             return
         try:
@@ -2242,6 +2329,9 @@ class FrpUi:
         threading.Thread(target=self._service_action, args=("restart",), daemon=True).start()
 
     def _service_action(self, action):
+        if not self.configuration_ready():
+            self.post_ui(self.open_setup)
+            return
         operation = self.remote.stop_service if action == "stop" else self.remote.restart_service
         code, stdout, stderr = operation()
         if code:
@@ -2263,6 +2353,9 @@ class FrpUi:
         self._set_local_enabled(False)
 
     def _set_local_enabled(self, enabled):
+        if enabled and not self.configuration_ready():
+            self.post_ui(self.open_setup)
+            return
         try:
             with self.local_action_lock:
                 config = load_config()
@@ -2288,12 +2381,18 @@ class FrpUi:
 
     def apply_persistent_services(self):
         """Register the durable user task after saving service configuration."""
+        if not self.configuration_ready():
+            self.post_ui(self.update_setup_status)
+            return
         self.enable_startup()
 
     def disable_startup(self):
         threading.Thread(target=self._startup_action, args=("disable",), daemon=True).start()
 
     def _startup_action(self, action):
+        if action == "enable" and not self.configuration_ready():
+            self.post_ui(self.open_setup)
+            return
         code, stdout, stderr = self.startup.enable() if action == "enable" else self.startup.disable()
         if code:
             self.log(stderr or f"Startup {action} failed.")
@@ -2309,6 +2408,10 @@ class FrpUi:
         self.update_startup_text_async()
 
     def open_config_editor(self):
+        if self.setup_window is None:
+            self.open_setup()
+        if self.setup_window.busy:
+            return
         if self.config_editor_window is not None and self.config_editor_window.winfo_exists():
             self.config_editor_window.deiconify()
             self.config_editor_window.lift()
@@ -2317,17 +2420,17 @@ class FrpUi:
 
         path = active_config_path()
         try:
-            text = path.read_text(encoding="utf-8-sig") if path.exists() else json.dumps(load_config(), indent=2) + "\n"
-        except OSError as exc:
+            text = json.dumps(self.setup_window.candidate(), indent=2, ensure_ascii=False) + "\n"
+        except (OSError, ValueError) as exc:
             messagebox.showerror("Configuration file", f"Could not read the configuration file: {exc}")
             return
 
-        window = Toplevel(self.root)
+        window = Toplevel(self.setup_window.window)
         self.config_editor_window = window
         window.title(f"Edit {path.name}")
         window.geometry("640x680")
         window.configure(bg=self.COLORS["bg"])
-        window.transient(self.root)
+        window.transient(self.setup_window.window)
         window.protocol("WM_DELETE_WINDOW", self.close_config_editor)
         window.bind("<Escape>", lambda _event: self.close_config_editor())
 
@@ -2364,7 +2467,7 @@ class FrpUi:
 
         actions = Frame(shell, bg=self.COLORS["bg"])
         actions.pack(fill=X)
-        self._action_button(actions, "Save", self.save_config_editor, "accent").pack(side=LEFT, padx=(0, 8))
+        self._action_button(actions, "保存草稿", self.save_config_editor, "accent").pack(side=LEFT, padx=(0, 8))
         self._action_button(actions, "Cancel", self.close_config_editor, "secondary").pack(side=LEFT)
 
         window.grab_set()
@@ -2379,6 +2482,8 @@ class FrpUi:
             except TclError:
                 pass
             window.destroy()
+        if self.setup_window is not None and self.setup_window.window.winfo_exists():
+            self.setup_window.window.grab_set()
 
     def save_config_editor(self):
         raw = self.config_editor_text.get("1.0", "end-1c")
@@ -2388,27 +2493,35 @@ class FrpUi:
             messagebox.showerror("Configuration file", f"Invalid JSON: {exc}")
             return
         try:
+            self.setup_window.validate_form_config(parsed)
+            parsed["setup_pending"] = True
             save_config(parsed)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             messagebox.showerror("Configuration file", str(exc))
             return
         self.config.clear()
         self.config.update(parsed)
         self.token_text.set(self.mask_token())
         self.config_path_text.set(f"Editing: {active_config_path()}")
+        self.update_setup_status()
         self.log("Saved configuration file.")
+        self.setup_window.load_form(parsed)
         self.close_config_editor()
-        self.apply_persistent_services()
-        self.refresh_async()
+        self.setup_window.append("高级配置已保存为草稿；检查并保存连接后应用到后台。")
 
     def reload_config_file(self):
         try:
             fresh = load_config()
-        except (OSError, json.JSONDecodeError) as exc:
+            if self.setup_window is not None:
+                self.setup_window.validate_form_config(fresh)
+        except (OSError, ValueError) as exc:
             messagebox.showerror("Configuration file", f"Could not reload the configuration file: {exc}")
             return
         self.config.clear()
         self.config.update(fresh)
+        if self.setup_window is not None:
+            self.setup_window.load_form(fresh)
+        self.update_setup_status()
         self.token_text.set(self.mask_token())
         self.log("Reloaded configuration from disk.")
         self.refresh_async()
@@ -2461,6 +2574,9 @@ class FrpUi:
         threading.Thread(target=self._update_local_text, daemon=True).start()
 
     def _update_local_text(self):
+        if not self.configuration_ready():
+            self.post_ui(lambda: self._apply_local_text("本机服务：等待连接设置；完成后才能启动隧道。"))
+            return
         generation = getattr(self, "local_action_generation", 0)
         try:
             processes = self.daemon.process_snapshot()
@@ -2517,6 +2633,9 @@ class FrpUi:
             self.open_rdp()
 
     def open_rdp(self):
+        if not self.configuration_ready():
+            self.open_setup()
+            return
         item = self.client_list.selected()
         if not item:
             messagebox.showinfo("RDP", "Select a client first.")
@@ -2540,7 +2659,6 @@ class FrpUi:
 def installation_id():
     identity = os.path.normcase(str(PROJECT_DIR.resolve()))
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
-
 
 
 def service_mutex_name(role):
@@ -2614,6 +2732,8 @@ class ServiceSupervisor:
         self.next_files_attempt = 0
 
     def tick(self, config):
+        if config.get("setup_pending", False):
+            return
         # Keep each subsystem independent: missing WinFsp must not stop RDP/SSH.
         if not frp_daemon_processes():
             process = subprocess.Popen(application_command("--daemon"), cwd=str(PROJECT_DIR),
@@ -2773,6 +2893,8 @@ def run_application(args, parser):
     config = load_config()
     if not any((args.smoke_test, args.check, args.check_auto_port, args.files_status, args.files_check)):
         config = initialize_service_defaults(config)
+    if config.get("setup_pending") and (args.daemon or args.files_daemon):
+        return
     if any((args.files_daemon, args.files_start, args.files_stop, args.files_status, args.files_check)):
         manager = FileManager(config, PROJECT_DIR, application_command)
         try:

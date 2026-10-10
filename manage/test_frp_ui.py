@@ -65,7 +65,6 @@ class OpenExistingSessionTests(unittest.TestCase):
         prompt.assert_not_called()
 
 
-
 class CommandTests(unittest.TestCase):
     def test_frozen_installation_never_falls_back_to_root_config(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -184,7 +183,7 @@ class StartupManagerTests(unittest.TestCase):
             {
                 "status": "enabled",
                 "restart": "enabled",
-                "entry": "FRP Windows frpc Daemon",
+                "entry": manager.task_name(),
             },
         )
 
@@ -788,6 +787,7 @@ class NativeProcessTests(unittest.TestCase):
 class ServiceActionTests(unittest.TestCase):
     def ui(self):
         ui = frp_ui.FrpUi.__new__(frp_ui.FrpUi)
+        ui.configuration_ready = Mock(return_value=True)
         return ui
 
     @patch("frp_ui.save_config")
