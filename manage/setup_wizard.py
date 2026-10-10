@@ -8,6 +8,7 @@ import webbrowser
 from pathlib import Path
 from tkinter import BooleanVar, Canvas, StringVar, Toplevel, Text, filedialog, messagebox, ttk
 from windows_rdp import prepare_rdp
+from legacy_frpc import retire_legacy_frpc
 from ssh_password import password_login
 
 
@@ -183,6 +184,8 @@ def connection_checks(config, root, remote_factory, run_command, emit, enable_rd
         emit("提醒：SSH 转发不会安装 SSH 服务；本机需已有 Windows OpenSSH Server 或 WSL SSH。")
     if config.get("files", {}).get("mounts") and config["files"].get("auto_start"):
         emit("提醒：挂载网络盘还需要 WinFsp，可从“本机服务”页面打开下载入口。")
+    if success and enable_rdp:
+        success = retire_legacy_frpc(config, run_command, emit)
     return success
 
 

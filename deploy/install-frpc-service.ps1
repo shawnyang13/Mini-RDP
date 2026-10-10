@@ -144,11 +144,7 @@ if (-not (Test-Path $frpcPath)) {
     throw "frpc.exe was not found at $frpcPath. Run without -SkipDownload or copy frpc.exe there first."
 }
 
-if ($ClientName -eq "A") {
-    $proxyName = "win-a-rdp"
-} else {
-    $proxyName = "win-b-rdp"
-}
+$proxyName = [Environment]::MachineName + "-RDP"
 
 $portWasAllocated = $false
 $sshArgs = @()
@@ -285,10 +281,19 @@ if (-not $TaskName) {
     $TaskName = "FRP Client $ClientName"
 }
 
-if ($TaskName -ne "FRP Client") {
-    Stop-ScheduledTask -TaskName "FRP Client" -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskName "FRP Client" -Confirm:$false -ErrorAction SilentlyContinue
+# Previous A/B tasks share this same config file. Retire their startup entries
+# before registering its replacement, so only one process publishes the service.
+Get-ScheduledTask | Where-Object {
+    $_.TaskName -ne $TaskName -and @($_.Actions | Where-Object {
+        $_.Execute -eq $frpcPath -and $_.Arguments -like "*$configPath*"
+    }).Count -gt 0
+} | ForEach-Object {
+    Disable-ScheduledTask -InputObject $_ | Out-Null
+    Stop-ScheduledTask -InputObject $_
 }
+Get-CimInstance Win32_Process -Filter "Name = 'frpc.exe'" | Where-Object {
+    $_.ExecutablePath -eq $frpcPath -and $_.CommandLine -like "*$configPath*"
+} | ForEach-Object { Invoke-CimMethod -InputObject $_ -MethodName Terminate | Out-Null }
 
 $action = New-ScheduledTaskAction -Execute $frpcPath -Argument "-c `"$configPath`""
 $trigger = New-ScheduledTaskTrigger -AtStartup

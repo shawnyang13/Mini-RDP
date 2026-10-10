@@ -736,6 +736,7 @@ class ClientListTests(unittest.TestCase):
                 {
                     "name": "jupitor-rdp",
                     "hostname": "Jupitor",
+                    "rdp_verified": True,
                     "remote_port": 63380,
                     "status": "online",
                     "service": "RDP",
@@ -749,7 +750,7 @@ class ClientListTests(unittest.TestCase):
                 },
             ],
             local_active=True,
-            profile={"name": "jupitor-rdp", "remote_port": 63380},
+            profile={"name": "jupitor-rdp", "remote_port": 63380, "rdp_available": True},
             local_running=True,
         )
 

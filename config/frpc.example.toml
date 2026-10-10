@@ -9,12 +9,12 @@ log.level = "info"
 log.maxDays = 7
 
 [[proxies]]
-name = "win-a-rdp"
+name = "YOUR_HOSTNAME-RDP"
 type = "tcp"
 localIP = "127.0.0.1"
 localPort = 3389
 remotePort = 63389
 
 [proxies.annotations]
-hostname = "WINDOWS-HOSTNAME"
-client_id = "win-a-rdp"
+hostname = "YOUR_HOSTNAME"
+client_id = "YOUR_HOSTNAME-RDP"

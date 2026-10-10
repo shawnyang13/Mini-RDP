@@ -1,21 +1,23 @@
 # WFH 默认服务
 
-Client services 使用中等图标网格：蓝色电脑代表 RDP，黑色终端代表 SSH，黄色共享文件夹代表文件分享。连接时显示彩色，断开或未知状态显示灰色，并显示状态文字。文件分享的 STCP/XTCP 通道合并显示；仍有配置的离线服务显示灰色，服务端无配置的历史占位记录不显示，已从列表移除的远端服务不再保留。支持单击选择、方向键导航、双击或 Enter 打开 RDP/文件分享管理，窗口缩放时自动换行。
+Client services 使用中等图标网格：蓝色电脑代表 RDP，黑色终端代表 SSH，黄色共享文件夹代表文件分享。RDP 条目必须获得真实 RDP 协议响应：远端通过公网转发端口检测，本机通过配置的本地端口检测；仅 FRP 注册在线、仅配置了端口或只接受 TCP 而不响应 RDP 的条目不显示，检测失败后从当前列表移除。同一真实主机只显示一个 RDP 入口，使用 `<主机名>-RDP` 展示，优先使用已验证的正式隧道。旧 `win-a-rdp` / `win-b-rdp` 只有能确认真实主机时才作为备用路由，保留实际端口，不显示占位名称。探测不提交账号密码，也不建立桌面会话；端点响应并不保证后续账号登录成功。远端 RDP 因离线或网络阻断而无法确认时也不显示，本机确有 RDP 服务但隧道断开时显示灰色。SSH 和文件共享保留各自状态逻辑，文件分享的 STCP/XTCP 通道合并显示。支持单击选择、方向键导航、双击或 Enter 打开 RDP/文件分享管理，窗口缩放时自动换行。
 
-正常打开 WFH 管理时会补齐并保存安装默认配置，注册当前用户的登录启动任务，并启动后台 supervisor。关闭管理窗口后守护继续运行；任务注册失败时仍尝试启动当前会话的 supervisor，并在日志中显示原因。
+正常打开 WFH 管理时会补齐并保存安装默认配置。缺少连接配置时自动打开首次设置引导；完成“检查并保存连接”后才注册当前用户的登录启动任务并启动后台 supervisor。已有完整配置仍直接启动。关闭管理窗口后守护继续运行；任务注册失败时仍尝试启动当前会话的 supervisor，并在日志中显示原因。
 
 | 服务 | 默认名称 | 本地目标 | 远端端口 |
 | --- | --- | --- | --- |
 | RDP | 主机名-RDP | 127.0.0.1:3389 | 63380–63390 自动分配 |
 | SSH | 主机名-SSH | 127.0.0.1:22 | 6000–6010 自动分配 |
-| Share FILE | 主机名-share | D:\WFH-Share | 私有 STCP/XTCP 分享 |
+| Share FILE | 主机名-share | 当前用户目录\WFH-Share | 私有 STCP/XTCP 分享 |
 
 RDP 使用 `local_client`，SSH 使用 `extra_proxies` 中 `service: "SSH"` 的条目。`name: "auto"` 根据运行机器的主机名生成名称。`remote_port_range` 是 WFH 的配置字段：管理程序通过现有 SSH 通道查询服务器空闲端口，再让 frpc 向 frps 注册，冲突时在对应范围内重试。服务器必须放行这些端口（frps `allowPorts` 和防火墙），并配置可用的管理 SSH 登录。范围耗尽会记录错误，不会越界分配。
 
-在 Settings → Configuration 的 JSON 编辑器中可修改名称、本地端口、远端范围或固定端口；固定端口需将 `auto_allocate_remote_port` 设为 `false`。SSH 条目的 `enabled: false` 可禁用 SSH；`local_client.enabled` 控制 RDP/SSH 隧道进程整体。
+在 Settings → 连接设置 → 高级配置的 JSON 编辑器中可修改名称、本地端口、远端范围或固定端口；固定端口需将 `auto_allocate_remote_port` 设为 `false`。SSH 条目的 `enabled: false` 可禁用 SSH；`local_client.enabled` 控制 RDP/SSH 隧道进程整体。编辑保存为草稿，通过“检查并保存连接”检查后应用。
 
-首次初始化为默认分享生成独立密码和 secret key，并保存到配置。文件守护准备启动时创建 `D:\WFH-Share`；D 盘不存在时显示错误并等待修改路径，不会改用其他磁盘。Shared folders → Edit 可修改目标、名称及凭据；开关对应 `files.auto_start`。`create_directory: true` 允许自动创建目标目录。要把另一台机器的分享挂成盘符，使用 Copy connection / Mount remote 指定对端和盘符。
+无连接配置的新安装默认不启用可选 SSH 转发和文件共享，可在引导中勾选。首次初始化为默认分享生成独立密码和 secret key，并保存到配置。文件守护准备启动时创建当前用户目录下的 `WFH-Share`；已有自定义路径保持不变。Shared folders → Edit 可修改目标、名称及凭据；开关对应 `files.auto_start`。`create_directory: true` 允许自动创建目标目录。要把另一台机器的分享挂成盘符，使用 Copy connection / Mount remote 指定对端和盘符。
 
 RDP/SSH 和文件分享使用各自的 frpc 进程，由同一 supervisor 维护；文件分享故障不会阻止 RDP/SSH 守护。首次初始化保留已配置服务；`service_defaults_initialized: true` 记录初始化完成，此后删除的服务不会重新添加，关闭的服务也不会被默认值重新开启。
 
-依赖仍需安装：frpc、文件分享所需 rclone，以及挂载远端盘符时所需 WinFsp。本机 RDP 和 SSH 服务必须已启用并监听配置的本地端口。
+依赖仍需安装：frpc、文件分享所需 rclone，以及挂载远端盘符时所需 WinFsp。首次设置选择本机 RDP 后，“检查并保存连接”会按需申请 UAC 授权，设置 Windows 远程桌面开关、防火墙规则和服务启动，并确认监听；单独“检查连接”仅检测。家庭版和禁止 RDP 的组策略会得到明确提示。SSH 转发仍需本机已经安装并启用 SSH 服务。
+
+首次“检查并保存连接”会检查旧安装器的 `C:\Program Files\frp\frpc.toml`。仅当它是同一服务器地址和 FRP 端口、同一本地 RDP 端口、单个 `win-a-rdp` / `win-b-rdp` 代理时，申请管理员授权，停用引用该文件的旧任务并停止旧进程，保留配置和任务用于恢复。此操作只影响当前 Windows，远端主机需要各自接管。主 RDP 已发布的本地端口不会再由 `extra_proxies` 重复发布。

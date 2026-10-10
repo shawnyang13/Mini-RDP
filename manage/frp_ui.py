@@ -1,6 +1,7 @@
 import argparse
 import base64
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -30,6 +31,7 @@ from instance_session import InstanceSession, InstanceBusy, existing_ui_command
 from ssh_password import password_login, needs_password_fallback
 from ssh_dialog import ask_ssh
 from setup_wizard import SetupWizard, setup_issues, missing as setup_value_missing
+from rdp_probe import rdp_available
 
 if os.name == "nt":
     import winreg
@@ -535,7 +537,8 @@ def require_port_range(mapping, key):
 def validated_local_client(config):
     local = config.get("local_client", {})
     raw_name = str(local.get("name", "auto")).strip()
-    name = f"{socket.gethostname()}-RDP" if raw_name.lower() == "auto" else require_text(local, "name")
+    name = (f"{socket.gethostname()}-RDP" if raw_name.lower() in {"auto", "win-a-rdp", "win-b-rdp"}
+            else require_text(local, "name"))
     auto_allocate = bool(local.get("auto_allocate_remote_port", False))
     remote_port = optional_port(local, "remote_port")
     remote_range = require_port_range(local, "remote_port_range") if auto_allocate else None
@@ -582,6 +585,12 @@ def validated_extra_proxies(config):
         if not proxy.get("enabled", True):
             continue
         service = proxy_service_label(proxy.get("name"), proxy)
+        local = config.get("local_client", {})
+        if (service == "RDP" and local.get("enabled", True)
+                and str(proxy.get("local_ip", "127.0.0.1")).lower() in {"127.0.0.1", "localhost", "::1"}
+                and proxy.get("local_port") == local.get("local_port", 3389)):
+            # The primary client already publishes this exact local RDP endpoint.
+            continue
         name = require_text(proxy, "name", section)
         if name.lower() == "auto":
             name = f"{socket.gethostname()}-{service}"
@@ -644,6 +653,35 @@ def application_command(mode):
     return [pythonw_path(), str(Path(__file__).resolve()), mode]
 
 
+def unique_rdp_services(clients):
+    """One RDP entry per known machine; retain the chosen proxy's actual routing."""
+    entries, hosts = [], {}
+    for original in clients:
+        item = dict(original)
+        name = str(item.get("name", ""))
+        if (item.get("service") or proxy_service_label(name, item)) != "RDP":
+            entries.append(item)
+            continue
+        legacy = name.lower() in {"win-a-rdp", "win-b-rdp"}
+        hostname = str(item.get("hostname") or "").strip()
+        if not hostname and name.lower().endswith("-rdp") and not legacy:
+            hostname = name[:-4]
+        if setup_value_missing(hostname) or hostname.upper() == "WINDOWS-HOSTNAME":
+            if not legacy:
+                entries.append(item)
+            continue
+        item["label"] = f"{hostname}-RDP"
+        key = hostname.casefold()
+        if key not in hosts:
+            entries.append(key)
+        def rank(record):
+            return (bool(record.get("rdp_verified")),
+                    str(record.get("status", "")).lower() in {"online", "running", "active", "connected"},
+                    record["name"].casefold() == f"{hostname}-RDP".casefold(),
+                    record["name"].lower() not in {"win-a-rdp", "win-b-rdp"})
+        if key not in hosts or rank(item) > rank(hosts[key]):
+            hosts[key] = item
+    return [hosts[entry] if isinstance(entry, str) else entry for entry in entries]
 
 
 class StartupManager:
@@ -1665,10 +1703,23 @@ class ClientInventory:
         return [item for key, item in by_name.items() if key]
 
     def service_clients(self):
-        """Show configured services, excluding frps history whose config was removed."""
+        """RDP entries require a real protocol response, not merely FRP registration."""
         clients = [item for item in self.dashboard_clients()
                    if str(item.get("status", "")).lower() in {"online", "running", "active"}
                    or item.get("remote_port")]
+        host = self.config.get("remote_server", {}).get("public_ip") or self.config.get("remote_server", {}).get("ssh_host")
+        def verify(item):
+            if (item.get("service") or proxy_service_label(item.get("name"), item)) != "RDP":
+                return item
+            if str(item.get("status", "")).lower() not in {"online", "running", "active"}:
+                return None
+            if rdp_available(host, item.get("remote_port")):
+                return dict(item, service="RDP", rdp_verified=True)
+            return None
+        if clients:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                clients = [item for item in pool.map(verify, clients) if item is not None]
+        clients = unique_rdp_services(clients)
         if not self.config.get("frps_dashboard", {}).get("enabled"):
             return clients
         shares = {}
@@ -2263,6 +2314,12 @@ class FrpUi:
             clients = self.inventory.service_clients()
             processes = self.daemon.process_snapshot()
             profile = self.daemon.active_profile(processes)
+            profile["rdp_available"] = rdp_available("127.0.0.1", self.config.get("local_client", {}).get("local_port", 3389))
+            profile["local_rdp_proxies"] = {
+                proxy.get("name") for proxy in self.config.get("extra_proxies", [])
+                if proxy_service_label(proxy.get("name"), proxy) == "RDP"
+                and rdp_available(proxy.get("local_ip", "127.0.0.1"), proxy.get("local_port"))
+            }
             local_running = self.daemon.is_running(processes)
             local_active = local_running and proxy_is_online(clients, profile.get("name"), profile.get("remote_port"))
             self.post_ui(lambda: self.apply_client_snapshot(generation, clients, local_active, profile, local_running))
@@ -2284,7 +2341,7 @@ class FrpUi:
             self.local_display_name = active_name
         local_name = self.local_display_name
         configured = {}
-        if local_name:
+        if local_name and profile.get("rdp_available", False):
             configured[local_name] = {"name": local_name, "service": "RDP",
                                       "remote_port": profile.get("remote_port"), "enabled": local.get("enabled", True)}
         for proxy in config.get("extra_proxies", []):
@@ -2293,6 +2350,8 @@ class FrpUi:
             if name == "auto":
                 name = f"{socket.gethostname()}-{service}"
             if name:
+                if service == "RDP" and proxy.get("name") not in profile.get("local_rdp_proxies", set()):
+                    continue
                 configured[name] = dict(proxy, name=name, service=service,
                                         enabled=local.get("enabled", True) and proxy.get("enabled", True))
         files = config.get("files", {})
@@ -2308,6 +2367,8 @@ class FrpUi:
             name = client.get("name")
             if not name:
                 continue
+            if (client.get("service") or proxy_service_label(name, client)) == "RDP" and not client.get("rdp_verified"):
+                continue
             item = dict(records.get(name, {}), **client)
             item["service"] = client.get("service") or proxy_service_label(name, client)
             item["is_local"] = name in configured or str(client.get("hostname", "")).lower() == self.local_hostname
@@ -2319,7 +2380,8 @@ class FrpUi:
         if local_name in records:
             records[local_name].update(status="connected" if local_active else "disconnected",
                                        remote_port=profile.get("remote_port") if local_running else None)
-        self.service_items = sorted(records.values(), key=lambda item: (item.get("is_local", False), item["name"].lower()))
+        self.service_items = sorted(unique_rdp_services(records.values()),
+                                    key=lambda item: (item.get("is_local", False), (item.get("label") or item["name"]).lower()))
         self.client_list.set_items(self.service_items)
 
     def stop_frps(self):
