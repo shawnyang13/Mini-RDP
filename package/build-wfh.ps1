@@ -1,5 +1,6 @@
 param(
-    [switch] $IncludeLocalConfig
+    [switch] $IncludeLocalConfig,
+    [string] $OutputDirectory
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,8 +11,30 @@ $iconPath = Join-Path $packageDir "assets\wfh-app-logo.png"
 $exampleConfigPath = Join-Path $projectRoot "config\frp-ui.config.example.json"
 $versionPath = Join-Path $projectRoot "deploy\frp-version.txt"
 $distPath = Join-Path $packageDir "dist"
+if ($OutputDirectory) {
+    $distPath = if ([System.IO.Path]::IsPathRooted($OutputDirectory)) {
+        [System.IO.Path]::GetFullPath($OutputDirectory)
+    } else {
+        [System.IO.Path]::GetFullPath((Join-Path $projectRoot $OutputDirectory))
+    }
+}
 $buildPath = Join-Path $packageDir "build"
 $targetExe = [System.IO.Path]::GetFullPath((Join-Path $distPath "WFH.exe"))
+
+# Match the application's config lookup, and fail before stopping services or building.
+$localConfig = $null
+if ($IncludeLocalConfig) {
+    $configCandidates = @(
+        (Join-Path $projectRoot "config\frp-ui.config.json")
+        (Join-Path $projectRoot "frp-ui.config.json")
+    )
+    $localConfig = $configCandidates | Where-Object {
+        Test-Path -LiteralPath $_ -PathType Leaf
+    } | Select-Object -First 1
+    if (-not $localConfig) {
+        throw "Local config was not found. Expected config\frp-ui.config.json or frp-ui.config.json in the project root. Omit -IncludeLocalConfig to build without copying private config; existing dist config will be preserved."
+    }
+}
 
 function Get-TargetProcesses {
     @(Get-Process -Name WFH -ErrorAction SilentlyContinue | Where-Object {
@@ -49,6 +72,10 @@ python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('P
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller is not installed. Run: python -m pip install pyinstaller"
 }
+python -c "import psutil, paramiko"
+if ($LASTEXITCODE -ne 0) {
+    throw "WFH dependencies are missing. Run: python -m pip install -r manage\requirements.txt"
+}
 
 Push-Location $projectRoot
 try {
@@ -82,11 +109,8 @@ try {
     }
 
     if ($IncludeLocalConfig) {
-        $localConfig = Join-Path $projectRoot "config\frp-ui.config.json"
-        if (-not (Test-Path -LiteralPath $localConfig)) {
-            throw "Local config\frp-ui.config.json was not found."
-        }
         Copy-Item -LiteralPath $localConfig -Destination (Join-Path $distConfigDir "frp-ui.config.json") -Force
+        Write-Host "Copied local config: $localConfig"
     }
 
     Write-Host "Built: $(Join-Path $distPath 'WFH.exe')"

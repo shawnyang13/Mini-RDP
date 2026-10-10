@@ -28,7 +28,7 @@ from files_ui import FilesWindow
 from service_icons import ServiceIcons
 from ssh_password import password_login, needs_password_fallback
 from ssh_dialog import ask_ssh
-from instance_session import InstanceSession, InstanceBusy
+from instance_session import InstanceSession, InstanceBusy, existing_ui_command
 
 if os.name == "nt":
     import winreg
@@ -72,7 +72,8 @@ def update_summary(frps_version, frpc_version, pinned_version, latest_version):
 
 
 def active_config_path():
-    if CONFIG_PATH.exists():
+    # Packaged installations always own their adjacent config directory.
+    if FROZEN or CONFIG_PATH.exists():
         return CONFIG_PATH
     if LEGACY_CONFIG_PATH.exists():
         return LEGACY_CONFIG_PATH
@@ -408,18 +409,63 @@ def close_windows_handle(handle):
         kernel32.CloseHandle(handle)
 
 
-def activate_existing_ui():
+def activate_existing_ui(pids=()):
     if os.name != "nt":
         return
     user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.FindWindowW.restype = ctypes.c_void_p
-    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
     user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
-    window = user32.FindWindowW(None, "WFH")
-    if window:
-        user32.ShowWindow(window, 9)
-        user32.SetForegroundWindow(window)
+    activated = False
+
+    @callback_type
+    def visit(window, _):
+        nonlocal activated
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+        title = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(window, title, len(title))
+        if pid.value in pids and title.value == "WFH":
+            user32.ShowWindow(window, 9)
+            user32.SetForegroundWindow(window)
+            activated = True
+            return False
+        return True
+
+    user32.EnumWindows(visit, 0)
+    return activated
+
+
+
+def open_existing_session(records):
+    current_root = os.path.normcase(str(PROJECT_DIR.resolve()))
+    foreign = next((record for record in records if record["root"] != current_root), None)
+    if foreign:
+        raise RuntimeError(f"另一个目录的 WFH 仍在运行：{foreign['root']}\n"
+                           f"当前程序的配置位置：{active_config_path()}\n"
+                           "切换前请停用旧目录的启动任务并停止其后台。不会改为打开旧目录的配置。")
+    records = [record for record in records if record["root"] == current_root]
+    ui_pids = [record["pid"] for record in records if record["role"] == "ui"]
+    if ui_pids:
+        # The owner registers before Tk creates its window.
+        for _ in range(30):
+            if activate_existing_ui(ui_pids):
+                return
+            time.sleep(0.1)
+        raise RuntimeError("WFH 界面仍在启动或暂时无法显示，请稍后重试。")
+    owner = next((record for record in records
+                  if record["role"] in ("supervisor", "daemon", "files")), None)
+    if owner is None:
+        raise RuntimeError("WFH 正在执行后台操作，请稍后重试。")
+    command = existing_ui_command(owner)
+    # A one-file child must unpack independently of this short-lived launcher.
+    environment = os.environ.copy()
+    environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    subprocess.Popen(command, cwd=owner["root"], env=environment,
+                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def daemon_log(config, text):
@@ -2491,10 +2537,14 @@ class FrpUi:
         self.safe_after(1000, self.tick)
 
 
-def service_mutex_name(role):
+def installation_id():
     identity = os.path.normcase(str(PROJECT_DIR.resolve()))
-    suffix = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
-    return rf"Local\FRPWindowsUI{role}-{suffix}"
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
+
+
+
+def service_mutex_name(role):
+    return rf"Local\FRPWindowsUI{role}-{installation_id()}"
 
 
 def run_daemon(config):
@@ -2711,8 +2761,10 @@ def main():
             return run_application(args, parser)
     except InstanceBusy as exc:
         if not background and not control:
-            activate_existing_ui()
-            messagebox.showinfo("WFH", str(exc))
+            try:
+                open_existing_session(exc.records)
+            except (RuntimeError, OSError, psutil.Error) as error:
+                messagebox.showerror("WFH", f"无法打开正在运行的 WFH 界面：{error}")
         elif control:
             parser.exit(1, str(exc) + "\n")
 
@@ -2758,10 +2810,13 @@ def run_application(args, parser):
 
     ui_mutex = None
     if not args.smoke_test:
-        ui_mutex, already_running = acquire_windows_mutex(r"Local\FRPWindowsManagerUI")
+        ui_mutex, already_running = acquire_windows_mutex(service_mutex_name("UI"))
         if already_running:
             close_windows_handle(ui_mutex)
-            activate_existing_ui()
+            session = InstanceSession(PROJECT_DIR, "ui")
+            with session.locked():
+                records = [record for record in session.records() if record["pid"] != os.getpid()]
+            open_existing_session(records)
             return
 
     try:

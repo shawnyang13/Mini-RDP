@@ -1,5 +1,6 @@
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -12,7 +13,82 @@ from unittest.mock import Mock, call, patch
 import frp_ui
 
 
+class OpenExistingSessionTests(unittest.TestCase):
+    def record(self, role, pid=123):
+        return {"role": role, "root": os.path.normcase(str(frp_ui.PROJECT_DIR.resolve())), "pid": pid}
+
+    def test_existing_window_is_activated_without_launching_another(self):
+        with patch.object(frp_ui, "activate_existing_ui", return_value=True) as activate, \
+                patch.object(frp_ui.subprocess, "Popen") as launch:
+            frp_ui.open_existing_session([self.record("daemon", 122), self.record("ui")])
+        activate.assert_called_once_with([123])
+        launch.assert_not_called()
+
+    def test_window_still_starting_is_retried(self):
+        with patch.object(frp_ui, "activate_existing_ui", side_effect=[False, True]) as activate, \
+                patch.object(frp_ui.time, "sleep"):
+            frp_ui.open_existing_session([self.record("ui")])
+        self.assertEqual(activate.call_count, 2)
+
+    def test_background_only_launches_owners_ui_without_service_flags(self):
+        owner = self.record("supervisor")
+        command = [str(frp_ui.PROJECT_DIR / "WFH.exe")]
+        with patch.object(frp_ui, "existing_ui_command", return_value=command) as resolve, \
+                patch.object(frp_ui.subprocess, "Popen") as launch:
+            frp_ui.open_existing_session([owner])
+        resolve.assert_called_once_with(owner)
+        self.assertEqual(launch.call_args.args, (command,))
+        self.assertEqual(launch.call_args.kwargs["cwd"], owner["root"])
+        self.assertEqual(launch.call_args.kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+
+    def test_foreign_directory_never_activates_or_launches_its_ui(self):
+        records = [{"role": "ui", "root": "C:/Other WFH", "pid": 456},
+                   {"role": "supervisor", "root": "C:/Other WFH", "pid": 457}]
+        with patch.object(frp_ui, "activate_existing_ui") as activate, \
+                patch.object(frp_ui.subprocess, "Popen") as launch:
+            with self.assertRaises(RuntimeError):
+                frp_ui.open_existing_session(records)
+        activate.assert_not_called()
+        launch.assert_not_called()
+
+    def test_ui_startup_conflict_routes_to_owner_without_close_prompt(self):
+        records = [self.record("ui")]
+        with patch.object(frp_ui.sys, "argv", ["WFH"]), \
+                patch.object(frp_ui, "InstanceSession") as session, \
+                patch.object(frp_ui, "open_existing_session") as reopen, \
+                patch.object(frp_ui, "run_application") as run, \
+                patch.object(frp_ui.messagebox, "showinfo") as prompt:
+            session.return_value.__enter__.side_effect = frp_ui.InstanceBusy("busy", records)
+            frp_ui.main()
+        reopen.assert_called_once_with(records)
+        run.assert_not_called()
+        prompt.assert_not_called()
+
+
+
 class CommandTests(unittest.TestCase):
+    def test_frozen_installation_never_falls_back_to_root_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            legacy = root / "frp-ui.config.json"
+            legacy.write_text('{"source": "legacy"}', encoding="utf-8")
+            expected = root / "config" / "frp-ui.config.json"
+            with patch.object(frp_ui, "FROZEN", True), \
+                    patch.object(frp_ui, "CONFIG_PATH", expected), \
+                    patch.object(frp_ui, "LEGACY_CONFIG_PATH", legacy):
+                self.assertEqual(frp_ui.active_config_path(), expected)
+
+    def test_frozen_paths_use_executable_directory_not_source_or_extraction_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / "installation" / "WFH.exe"
+            with patch.object(sys, "frozen", True, create=True), \
+                    patch.object(sys, "executable", str(executable)), \
+                    patch.object(sys, "_MEIPASS", str(Path(directory) / "unpacked"), create=True):
+                namespace = runpy.run_path(str(Path(frp_ui.__file__)), run_name="path_test")
+            expected = executable.parent / "config" / "frp-ui.config.json"
+            self.assertEqual(namespace["PROJECT_DIR"], executable.parent)
+            self.assertEqual(namespace["active_config_path"](), expected)
+
     def test_frozen_application_command_runs_the_exe_directly(self):
         with patch("frp_ui.FROZEN", True), patch("frp_ui.sys.executable", r"C:\Apps\WFH.exe"):
             command = frp_ui.application_command("--daemon")

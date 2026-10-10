@@ -7,4 +7,5 @@ __pycache__/
 *.lnk
 package/build/
 package/dist/
+package/dist-next/
 package/*.spec

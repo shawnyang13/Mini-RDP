@@ -9,7 +9,25 @@ import psutil
 
 
 class InstanceBusy(RuntimeError):
-    pass
+    def __init__(self, message, records=()):
+        super().__init__(message)
+        self.records = list(records)
+
+
+def existing_ui_command(record):
+    """Reopen the owner's application, including registrations from older builds."""
+    process = psutil.Process(record["pid"])
+    if process.create_time() != record["created"]:
+        raise RuntimeError("后台进程已退出，请重新打开 WFH。")
+    root = Path(record["root"]).resolve()
+    executable = Path(process.exe()).resolve()
+    script = root / "manage" / "frp_ui.py"
+    command = process.cmdline()
+    if len(command) > 1 and Path(command[1]).resolve() == script and script.is_file():
+        return [str(executable), str(script)]
+    if executable.parent == root and executable.is_file():
+        return [str(executable)]
+    raise RuntimeError(f"无法找到后台对应的 WFH 启动程序：{root}")
 
 
 class InstanceSession:
@@ -72,7 +90,7 @@ class InstanceSession:
             for record in records:
                 if record["root"] != self.root or record["role"] == self.role:
                     raise InstanceBusy("WFH 已在运行。请先关闭已有 WFH；切换程序目录时，还需停止旧目录的后台服务。\n"
-                                       + record["root"])
+                                       + record["root"], records)
             self.write(records + [self.identity])
         return self
 
