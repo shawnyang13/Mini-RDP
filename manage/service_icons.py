@@ -1,5 +1,6 @@
 """Keyboard-accessible medium service icons, drawn with native Tk canvas shapes."""
 
+import time
 from tkinter import Canvas
 
 
@@ -16,11 +17,12 @@ class ServiceIcons(Canvas):
         self.items = []
         self.selected_key = None
         self.activate = activate
+        self.last_activation = (None, 0.0)
         self.columns = 1
         self.bind("<Configure>", lambda _: self.draw())
         self.bind("<Button-1>", self.click)
         self.bind("<Double-Button-1>", self.double_click)
-        self.bind("<Return>", lambda _: self.activate())
+        self.bind("<Return>", lambda _: self.activate_selected())
         self.bind("<MouseWheel>", self.wheel)
         for key in ("Left", "Right", "Up", "Down", "Home", "End"):
             self.bind(f"<{key}>", self.navigate)
@@ -54,8 +56,20 @@ class ServiceIcons(Canvas):
 
     def double_click(self, event):
         self.click(event)
-        if self.selected():
-            self.activate()
+        # Double click opens the service directly: RDP window, SSH terminal or Files.
+        self.activate_selected()
+
+    def activate_selected(self):
+        item = self.selected()
+        if not item:
+            return
+        # Rapid repeated activation must not open two windows for the same service.
+        now = time.monotonic()
+        name, when = self.last_activation
+        if name == item["name"] and now - when < 1.5:
+            return
+        self.last_activation = (item["name"], now)
+        self.activate()
 
     def navigate(self, event):
         index = next((i for i, item in enumerate(self.items) if item["name"] == self.selected_key), 0)

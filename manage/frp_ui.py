@@ -2117,7 +2117,9 @@ class FrpUi:
         client_scroll.pack(side=RIGHT, fill=Y)
         client_actions = Frame(middle, bg=self.COLORS["panel"])
         client_actions.pack(fill=X, padx=14, pady=(0, 14))
-        self._action_button(client_actions, "Open selected RDP", self.open_rdp, "accent").pack(side=RIGHT)
+        Label(client_actions, text="双击图标连接：RDP 打开远程桌面，SSH 打开终端，FILE 打开文件共享。",
+              bg=self.COLORS["panel"], fg=self.COLORS["muted"]).pack(side=LEFT)
+        self._action_button(client_actions, "Connect selected", self.open_selected_service, "accent").pack(side=RIGHT)
 
         bottom = self._card(shell, "Activity log")
         bottom.pack(side=TOP, fill=BOTH, expand=True)
@@ -3056,34 +3058,182 @@ class FrpUi:
         self.post_ui(lambda: self.startup_text.set(text))
 
     def open_selected_service(self):
+        if not self.configuration_ready():
+            self.open_setup()
+            return
         item = self.client_list.selected()
-        if item and item["service"] == "FILE":
+        if not item:
+            messagebox.showinfo("WFH", "请先选择一个服务。")
+        elif item["service"] == "FILE":
             self.open_files()
-        elif item and item["service"] == "RDP":
+        elif item["service"] == "RDP":
             self.open_rdp()
+        elif item["service"] == "SSH":
+            self.open_ssh()
+
+    def service_endpoint(self, item, title):
+        """Public server and port of a service; None (with an error) when it has no port yet."""
+        if not self.configuration_ready():
+            self.open_setup()
+            return None
+        port = item.get("remote_port")
+        if (not port or port == "-") and item.get("is_local"):
+            port = self.saved_extra_port(item["name"])
+        remote = self.config.get("remote_server", {})
+        server = remote.get("public_ip") or remote.get("ssh_host")
+        if not port or port == "-" or not server:
+            messagebox.showerror(title, f"{item.get('label') or item['name']} 还没有分配远端端口，请等隧道连接后再试。")
+            return None
+        if str(item.get("status", "")).lower() not in {"online", "connected", "active", "running"}:
+            self.log(f"{item.get('label') or item['name']} 当前显示未连接，仍尝试连接。")
+        return server, int(port)
+
+    def saved_extra_port(self, name):
+        try:
+            state = json.loads(self.daemon.state_path().read_text(encoding="utf-8"))
+            return int(state.get("extra_ports", {}).get(name))
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
 
     def open_rdp(self):
         if not self.configuration_ready():
             self.open_setup()
             return
         item = self.client_list.selected()
-        if not item:
-            messagebox.showinfo("RDP", "Select a client first.")
+        if not item or item["service"] != "RDP":
+            messagebox.showinfo("RDP", "请先选择一个 RDP 服务。")
             return
-        if item["service"] != "RDP":
-            messagebox.showinfo("RDP", "The selected service is not RDP.")
+        endpoint = self.service_endpoint(item, "RDP")
+        if endpoint:
+            server, port = endpoint
+            subprocess.Popen(["mstsc", f"/v:{server}:{port}"])
+            self.log(f"Opening Remote Desktop to {server}:{port} ({item.get('label') or item['name']}).")
+
+    def open_ssh(self):
+        if not self.configuration_ready():
+            self.open_setup()
             return
-        port = item.get("remote_port")
-        server = self.config.get("remote_server", {}).get("public_ip") or self.config.get("remote_server", {}).get("ssh_host")
-        if not port or port == "-":
-            messagebox.showerror("RDP", "Selected client has no remote port.")
+        item = self.client_list.selected()
+        if not item or item["service"] != "SSH":
             return
-        subprocess.Popen(["mstsc", f"/v:{server}:{port}"])
+        name = item.get("label") or item["name"]
+        if item.get("is_local") and not local_port_listening(item.get("local_port") or 22):
+            self.log(f"本机 SSH 服务（端口 {item.get('local_port') or 22}）没有响应；SSH 由 WSL 提供时请确认 WSL 中的 ssh 已启动，"
+                     "否则启动 Windows 的 OpenSSH SSH Server。")
+        endpoint = self.service_endpoint(item, "SSH")
+        if not endpoint:
+            return
+        server, port = endpoint
+        threading.Thread(target=self._launch_ssh, args=(dict(item), name, server, port), daemon=True).start()
+
+    def _launch_ssh(self, item, name, server, port):
+        # Resolving the WSL user may take a moment; keep it off the Tk thread.
+        user = resolve_ssh_user(self.config, item)
+        try:
+            command, flags = ssh_terminal_command(server, port, user, f"SSH {name}")
+            subprocess.Popen(command, creationflags=flags)
+        except (OSError, RuntimeError) as exc:
+            message = f"无法打开终端：{exc}"
+            self.post_ui(lambda: messagebox.showerror("SSH", message))
+            return
+        self.log(f"Opening SSH terminal to {user + '@' if user else ''}{server}:{port} ({name}).")
 
     def tick(self):
         self.tick_count += 1
         self.update_local_text_async()
         self.safe_after(1000, self.tick)
+
+
+SSH_USER_PATTERN = re.compile(r"^[A-Za-z0-9._\\-]{1,64}$")
+
+
+def valid_ssh_user(user):
+    return bool(SSH_USER_PATTERN.match(user or ""))
+
+
+WSL_USERS = {}
+
+
+def local_ssh_banner(port, timeout=1.0):
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout) as connection:
+            connection.settimeout(timeout)
+            return connection.recv(256).decode("ascii", errors="replace").strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def wsl_default_user(config):
+    """User of the configured WSL distribution, or of the default one ("" when WSL is unavailable)."""
+    if os.name != "nt":
+        return ""
+    distribution = str(config.get("startup", {}).get("wsl_distribution") or "").strip()
+    if distribution in WSL_USERS:
+        return WSL_USERS[distribution]
+    command = ["wsl.exe", *(["-d", distribution] if distribution else []), "--exec", "whoami"]
+    try:
+        code, stdout, _ = run_command(command, timeout=8)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    user = stdout.strip().splitlines()[-1].strip() if code == 0 and stdout.strip() else ""
+    user = user if valid_ssh_user(user) else ""
+    if user:
+        WSL_USERS[distribution] = user
+    return user
+
+
+def resolve_ssh_user(config, item):
+    """Login for an SSH service without asking: explicit config, then WSL (local), then Windows user."""
+    name = item.get("name")
+    configured = item.get("ssh_user") or config.get("ssh_users", {}).get(name)
+    if configured and valid_ssh_user(str(configured)):
+        return str(configured)
+    if item.get("is_local"):
+        local_ssh = next((p for p in config.get("extra_proxies", [])
+                          if proxy_service_label(p.get("name"), p) == "SSH" and p.get("ssh_user")), None)
+        if local_ssh and valid_ssh_user(str(local_ssh["ssh_user"])):
+            return str(local_ssh["ssh_user"])
+        # Port 22 answered by Linux (WSL) rather than Windows OpenSSH: log in as the WSL user.
+        banner = local_ssh_banner(item.get("local_port") or 22)
+        if banner and "windows" not in banner.lower():
+            wsl_user = wsl_default_user(config)
+            if wsl_user:
+                return wsl_user
+    user = os.environ.get("USERNAME") or ""
+    return user if valid_ssh_user(user) else ""
+
+
+def ssh_client_path():
+    native = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh.exe"
+    if native.is_file():
+        return str(native)
+    found = shutil.which("ssh")
+    if not found:
+        raise RuntimeError("找不到 ssh.exe。请在 Windows“可选功能”中安装 OpenSSH 客户端。")
+    return found
+
+
+def ssh_terminal_command(server, port, user, title):
+    """Command and creation flags that open an interactive terminal already connecting over SSH."""
+    if user and not valid_ssh_user(user):
+        raise RuntimeError("invalid SSH user name")
+    ssh = ssh_client_path()
+    target = f"{user}@{server}" if user else str(server)
+    terminal = shutil.which("wt")
+    if terminal:
+        # Windows Terminal keeps the tab open when ssh fails, so errors stay readable.
+        return [terminal, "new-tab", "--title", title, ssh, "-p", str(int(port)), target], 0
+    # Classic console: cmd /k keeps the window after ssh exits so its message is visible.
+    flags = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
+    return ["cmd.exe", "/k", ssh, "-p", str(int(port)), target], flags
+
+
+def local_port_listening(port, timeout=0.5):
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
 
 
 def installation_id():

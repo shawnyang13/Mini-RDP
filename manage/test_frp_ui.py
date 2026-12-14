@@ -1107,3 +1107,99 @@ class BackgroundLifecycleTests(unittest.TestCase):
         command = popen.call_args.args[0]
         self.assertEqual(command[-2:], ["--after-pid", str(os.getpid())])
         self.assertEqual(popen.call_args.kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+
+
+class ServiceConnectTests(unittest.TestCase):
+    def setUp(self):
+        # Never launch real windows or modal dialogs from these tests.
+        for target, name in ((frp_ui.subprocess, "Popen"), (frp_ui.messagebox, "askyesno"),
+                             (frp_ui.messagebox, "showerror"), (frp_ui.messagebox, "showinfo")):
+            patcher = patch.object(target, name)
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
+
+    def ui(self, item):
+        ui = frp_ui.FrpUi.__new__(frp_ui.FrpUi)
+        ui.config = {"remote_server": {"public_ip": "203.0.113.5"}}
+        ui.configuration_ready = Mock(return_value=True)
+        ui.client_list = Mock()
+        ui.client_list.selected.return_value = item
+        ui.log = Mock()
+        ui.post_ui = lambda callback: callback()
+        ui.daemon = Mock()
+        return ui
+
+    def run_threads_inline(self):
+        return patch.object(frp_ui.threading, "Thread",
+                            side_effect=lambda target, args, daemon: Mock(start=lambda: target(*args)))
+
+    def test_rdp_opens_remote_desktop(self):
+        ui = self.ui({"name": "Terre-RDP", "service": "RDP", "status": "online", "remote_port": 63380})
+        ui.open_selected_service()
+        self.Popen.assert_called_once_with(["mstsc", "/v:203.0.113.5:63380"])
+
+    def test_ssh_opens_terminal_directly_without_dialogs(self):
+        item = {"name": "Terre-SSH", "service": "SSH", "status": "online", "remote_port": 6001,
+                "is_local": True, "local_port": 22}
+        ui = self.ui(item)
+        with patch.object(frp_ui, "local_port_listening", return_value=True), \
+                patch.object(frp_ui, "resolve_ssh_user", return_value="shawn"), \
+                patch.object(frp_ui, "ssh_terminal_command", return_value=(["wt", "ssh"], 0)) as build, \
+                self.run_threads_inline():
+            ui.open_selected_service()
+        build.assert_called_once_with("203.0.113.5", 6001, "shawn", "SSH Terre-SSH")
+        self.Popen.assert_called_once_with(["wt", "ssh"], creationflags=0)
+        self.askyesno.assert_not_called()
+
+    def test_offline_service_is_tried_without_confirmation(self):
+        ui = self.ui({"name": "Terre-RDP", "service": "RDP", "status": "offline", "remote_port": 63380})
+        ui.open_selected_service()
+        self.Popen.assert_called_once()
+        self.askyesno.assert_not_called()
+
+    def test_ssh_without_port_uses_saved_allocation(self):
+        item = {"name": "Terre-SSH", "service": "SSH", "status": "online", "remote_port": None, "is_local": True}
+        ui = self.ui(item)
+        ui.saved_extra_port = Mock(return_value=6001)
+        self.assertEqual(ui.service_endpoint(item, "SSH"), ("203.0.113.5", 6001))
+
+    def test_ssh_user_resolution_order(self):
+        frp_ui.WSL_USERS.clear()
+        self.addCleanup(frp_ui.WSL_USERS.clear)
+        config = {"ssh_users": {"Other-SSH": "carol"}, "startup": {"wsl_distribution": "Ubuntu"},
+                  "extra_proxies": [{"name": "auto", "service": "SSH"}]}
+        with patch.dict(os.environ, {"USERNAME": "winuser"}), \
+                patch.object(frp_ui.os, "name", "nt"), \
+                patch.object(frp_ui, "local_ssh_banner", return_value="SSH-2.0-OpenSSH_9.6p1 Ubuntu"), \
+                patch.object(frp_ui, "run_command", return_value=(0, "linuxuser\n", "")) as run:
+            self.assertEqual(frp_ui.resolve_ssh_user(config, {"name": "Other-SSH"}), "carol")
+            self.assertEqual(frp_ui.resolve_ssh_user(config, {"name": "Terre-SSH", "is_local": True}), "linuxuser")
+            self.assertEqual(frp_ui.resolve_ssh_user(config, {"name": "Terre-SSH", "is_local": True}), "linuxuser")
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(frp_ui.resolve_ssh_user(config, {"name": "Remote-SSH"}), "winuser")
+        with patch.dict(os.environ, {"USERNAME": "winuser"}), \
+                patch.object(frp_ui, "local_ssh_banner", return_value="SSH-2.0-OpenSSH_for_Windows_9.5"):
+            self.assertEqual(frp_ui.resolve_ssh_user({}, {"name": "Terre-SSH", "is_local": True}), "winuser")
+
+    def test_terminal_command_rejects_unsafe_user_and_uses_cmd_fallback(self):
+        with self.assertRaises(RuntimeError):
+            frp_ui.ssh_terminal_command("h", 22, "a;calc", "t")
+        with patch.object(frp_ui.shutil, "which", return_value=None), \
+                patch.object(frp_ui, "ssh_client_path", return_value="ssh.exe"):
+            command, flags = frp_ui.ssh_terminal_command("h", 2222, "bob", "t")
+        self.assertEqual(command, ["cmd.exe", "/k", "ssh.exe", "-p", "2222", "bob@h"])
+        if os.name == "nt":
+            self.assertEqual(flags, subprocess.CREATE_NEW_CONSOLE)
+
+
+class ServiceIconClickTests(unittest.TestCase):
+    def test_repeated_activation_opens_once(self):
+        from service_icons import ServiceIcons
+        icons = ServiceIcons.__new__(ServiceIcons)
+        icons.items = [{"name": "a", "service": "RDP", "status": "online"}]
+        icons.selected_key = "a"
+        icons.last_activation = (None, 0.0)
+        icons.activate = Mock()
+        icons.activate_selected()
+        icons.activate_selected()
+        icons.activate.assert_called_once()
