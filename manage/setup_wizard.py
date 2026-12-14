@@ -117,8 +117,7 @@ def form_config(original, values):
         occupied = {p.get("local_port") for p in proxies} | {local.get("local_port")}
         files["shares"] = [{"name": "wfh-share", "create_directory": True,
                             "port": next(p for p in range(18780, 19000) if p not in occupied),
-                            "username": "wfh", "password": values.get("share_password") or secrets.token_urlsafe(24),
-                            "secret_key": values.get("share_secret") or secrets.token_urlsafe(32), "read_only": False}]
+                            "credentials": "derived", "read_only": False}]
     if files.get("shares"):
         files["shares"][0]["path"] = values["share_path"].strip()
     return config
@@ -195,7 +194,6 @@ class SetupWizard:
         self.base_config = copy.deepcopy(app.config)
         self.remote_factory, self.run_command, self.validate = remote_factory, run_command, validate
         self.busy = False
-        self.share_credentials = {"share_password": secrets.token_urlsafe(24), "share_secret": secrets.token_urlsafe(32)}
         parent = getattr(app, "settings_window", None)
         self.window = Toplevel(parent or app.root)
         if parent is not None:
@@ -343,8 +341,7 @@ class SetupWizard:
             self.output.configure(state="disabled")
 
     def candidate(self):
-        return form_config(self.base_config, {**self.share_credentials,
-                                            **{key: var.get() for key, var in self.values.items()}})
+        return form_config(self.base_config, {key: var.get() for key, var in self.values.items()})
 
     @staticmethod
     def validate_form_config(config):

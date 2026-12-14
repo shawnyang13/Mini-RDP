@@ -24,7 +24,8 @@ import psutil
 from tkinter import BOTH, END, LEFT, RIGHT, TOP, X, Y, Button, Canvas, Frame, Label, Listbox, PhotoImage, Scrollbar, StringVar, TclError, Text, Tk, Toplevel, messagebox
 from tkinter import font as tkfont
 
-from file_sharing import FileManager, settings_signature as file_settings_signature
+from file_sharing import (FileManager, auto_mount_entry, migrate_to_derived_credentials, validate_files,
+                          winfsp_installed, settings_signature as file_settings_signature)
 from files_ui import FilesWindow
 from service_icons import ServiceIcons
 from instance_session import InstanceSession, InstanceBusy, existing_ui_command
@@ -117,10 +118,11 @@ def initialize_service_defaults(config):
             used_ports = {item.get("bind_port") for item in files["mounts"]}
             share_port = next(port for port in range(18780, 19000) if port not in used_ports)
             files["shares"] = [{"name": host[:38] + "-share", "path": str(Path.home() / "WFH-Share"),
-                                "create_directory": True, "port": share_port, "username": "wfh",
-                                "password": secrets.token_urlsafe(24),
-                                "secret_key": secrets.token_urlsafe(32), "read_only": False}]
+                                "create_directory": True, "port": share_port,
+                                "credentials": "derived", "read_only": False}]
         config["service_defaults_initialized"] = True
+    # Share credentials come from the FRP token so every own machine can open every share.
+    migrate_to_derived_credentials(config)
     if first_setup:
         config.setdefault("files", {})["auto_start"] = False
         for proxy in config.get("extra_proxies", []):
@@ -2144,7 +2146,6 @@ class FrpUi:
         client_actions.pack(fill=X, padx=14, pady=(0, 14))
         Label(client_actions, text="双击图标连接：RDP 打开远程桌面，SSH 打开终端，FILE 打开文件共享。",
               bg=self.COLORS["panel"], fg=self.COLORS["muted"]).pack(side=LEFT)
-        self._action_button(client_actions, "Connect selected", self.open_selected_service, "accent").pack(side=RIGHT)
 
         bottom = self._card(shell, "Activity log")
         bottom.pack(side=TOP, fill=BOTH, expand=True)
@@ -3101,11 +3102,79 @@ class FrpUi:
         if not item:
             messagebox.showinfo("WFH", "请先选择一个服务。")
         elif item["service"] == "FILE":
-            self.open_files()
+            self.open_remote_share(item)
         elif item["service"] == "RDP":
             self.open_rdp()
         elif item["service"] == "SSH":
             self.open_ssh()
+
+    def open_remote_share(self, item):
+        """Mount another machine's share as a drive (once) and open it in Explorer."""
+        share = item.get("label") or str(item["name"]).removeprefix("wfh-files-")
+        if winfsp_installed():
+            threading.Thread(target=self._mount_and_open, args=(share,), daemon=True).start()
+            return
+        if messagebox.askyesno(
+                "打开远端共享",
+                f"把 {share} 挂载成盘符需要 WinFsp（只需安装一次）。\n"
+                "将通过 winget 安装 WinFsp，安装过程中会弹出管理员授权。\n\n现在安装吗？",
+                parent=self.root):
+            threading.Thread(target=self._install_winfsp_then_mount, args=(share,), daemon=True).start()
+
+    def _install_winfsp_then_mount(self, share):
+        self.log("正在安装 WinFsp（请在弹出的管理员授权中确认）…")
+        if not shutil.which("winget"):
+            self.log("找不到 winget，已打开 WinFsp 官方下载页，请手动安装后再双击共享。")
+            os.startfile("https://winfsp.dev/rel/")
+            return
+        code, stdout, stderr = run_command(
+            ["winget", "install", "--id", "WinFsp.WinFsp", "-e", "--silent",
+             "--accept-package-agreements", "--accept-source-agreements"], timeout=900)
+        if not winfsp_installed():
+            detail = (stderr or stdout or f"winget exit code {code}").strip().splitlines()[-1:] or [""]
+            self.log(f"WinFsp 安装未完成：{detail[0]}")
+            self.post_ui(lambda: messagebox.showerror("WinFsp", f"WinFsp 安装未完成：{detail[0]}"))
+            return
+        self.log("WinFsp 已安装。")
+        self._mount_and_open(share)
+
+    def _mount_and_open(self, share):
+        try:
+            with self.local_action_lock:
+                config = load_config()
+                files = config.setdefault("files", {})
+                mount = next((m for m in files.get("mounts") or [] if m.get("share_name") == share), None)
+                changed = not files.get("auto_start", True)
+                if mount is None:
+                    mount = auto_mount_entry(files, share)
+                    files.setdefault("mounts", []).append(mount)
+                    changed = True
+                files["auto_start"] = True
+                if changed:
+                    validate_files(config, PROJECT_DIR)
+                    save_config(config)
+                    self.post_ui(lambda: (self.config.clear(), self.config.update(config)))
+        except (ValueError, OSError) as exc:
+            message = f"无法挂载 {share}：{exc}"
+            self.log(message)
+            self.post_ui(lambda: messagebox.showerror("打开远端共享", message))
+            return
+        drive = mount["drive"] + "\\"
+        if not os.path.exists(drive):
+            self.log(f"正在把 {share} 挂载到 {mount['drive']}，后台应用配置约需十几秒…")
+            if not frp_supervisor_processes():
+                spawn_background("--supervisor")
+            deadline = time.monotonic() + 90
+            while not os.path.exists(drive) and time.monotonic() < deadline:
+                time.sleep(1)
+        if not os.path.exists(drive):
+            message = (f"{share} 在 90 秒内没有挂载到 {mount['drive']}。"
+                       f"请查看 runtime\\files\\mount-{mount['name']}.log，或在 Files 窗口查看状态。")
+            self.log(message)
+            self.post_ui(lambda: messagebox.showerror("打开远端共享", message))
+            return
+        os.startfile(drive)
+        self.log(f"已打开远端共享 {share}（{mount['drive']}）。")
 
     def service_endpoint(self, item, title):
         """Public server and port of a service; None (with an error) when it has no port yet."""

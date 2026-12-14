@@ -3,6 +3,7 @@
 import base64
 import ctypes
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -59,6 +60,79 @@ def identifier(value):
     return value
 
 
+def derived_credentials(token, share_name):
+    """Per-share WebDAV password and tunnel key, computable by every machine that holds the FRP token."""
+    key = str(token).encode("utf-8")
+
+    def part(label):
+        digest = hmac.new(key, f"wfh-files/v1/{label}/{share_name}".encode("utf-8"), hashlib.sha256).digest()
+        return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    return {"username": "wfh", "password": part("password"), "secret_key": part("secret")}
+
+
+def credential_mode(item):
+    """Entries default to token-derived credentials; old entries with explicit secrets stay manual."""
+    mode = item.get("credentials")
+    if mode is None:
+        # Any stored secret marks a legacy hand-configured entry; it is validated as such.
+        mode = "manual" if any(key in item for key in ("password", "secret_key")) else "derived"
+    if mode not in {"derived", "manual"}:
+        raise ValueError('credentials must be "derived" or "manual"')
+    return mode
+
+
+def migrate_to_derived_credentials(config):
+    """Switch existing shares and mounts to token-derived credentials. Returns True when changed."""
+    changed = False
+    files = config.get("files")
+    if not isinstance(files, dict):
+        return False
+    for role in ("shares", "mounts"):
+        for item in files.get(role) or []:
+            if isinstance(item, dict) and "credentials" not in item:
+                for key in ("password", "secret_key", "username"):
+                    item.pop(key, None)
+                item["credentials"] = "derived"
+                changed = True
+    return changed
+
+
+def winfsp_installed():
+    if os.name != "nt":
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WinFsp", 0,
+                            winreg.KEY_READ | winreg.KEY_WOW64_32KEY):
+            return True
+    except OSError:
+        return False
+
+
+def free_drive(used, exists=os.path.exists):
+    for letter in "ZYXWVUTSRQPONMLKJIHGFED":
+        drive = f"{letter}:"
+        if drive not in used and not exists(drive + "\\"):
+            return drive
+    raise ValueError("No free drive letter from D: to Z:")
+
+
+def auto_mount_entry(files, share_name, exists=os.path.exists):
+    """A mount for a remote share with a free drive letter and local port, using derived credentials."""
+    identifier(share_name)
+    entries = (files.get("shares") or []) + (files.get("mounts") or [])
+    names = {item.get("name") for item in entries}
+    base = (share_name[:40] + "-remote")
+    name, suffix = base, 2
+    while name in names:
+        name, suffix = f"{base[:44]}-{suffix}", suffix + 1
+    ports = {item.get("port", item.get("bind_port")) for item in entries}
+    bind_port = next(number for number in range(18780, 19000) if number not in ports)
+    drive = free_drive({str(item.get("drive", "")).upper() for item in files.get("mounts") or []}, exists)
+    return {"name": name, "share_name": share_name, "bind_port": bind_port, "drive": drive,
+            "credentials": "derived", "fallback_timeout_ms": 1000, "read_only": False}
+
+
 def validate_files(config, root):
     files = config.get("files", {})
     if not isinstance(files, dict):
@@ -81,6 +155,9 @@ def validate_files(config, root):
                 if name in names:
                     raise ValueError("duplicate name")
                 names.add(name)
+                if credential_mode(item) == "derived":
+                    share_name = name if role == "shares" else identifier(item.get("share_name"))
+                    item.update(derived_credentials(required(config.get("local_client", {}), "token"), share_name))
                 for key in ("secret_key", "username", "password"):
                     required(item, key)
                 if ":" in item["username"]:
@@ -340,13 +417,8 @@ class FileManager:
         frpc = self.executable(self.config.get("local_client", {}).get("frpc_path", r"C:\Program Files\frp\frpc.exe"))
         content = frpc_config(self.config, files, self.runtime / "frpc.log")
         if files["mounts"]:
-            import winreg
-            try:
-                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WinFsp", 0,
-                                    winreg.KEY_READ | winreg.KEY_WOW64_32KEY):
-                    pass
-            except OSError as exc:
-                raise ValueError("Install WinFsp on this computer before mounting a drive") from exc
+            if not winfsp_installed():
+                raise ValueError("Install WinFsp on this computer before mounting a drive")
             for item in files["mounts"]:
                 if os.path.exists(item["drive"] + "\\"):
                     raise ValueError(f'Drive {item["drive"]} is already in use')

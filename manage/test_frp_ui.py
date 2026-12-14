@@ -1253,3 +1253,65 @@ class SshProbeTests(unittest.TestCase):
             self.assertTrue(frp_ui.ssh_reachable("h", 22))
             self.assertTrue(frp_ui.ssh_reachable("h", 22, fresh=True))
         self.assertEqual(banner.call_count, 2)
+
+
+class RemoteShareOpenTests(unittest.TestCase):
+    def setUp(self):
+        for target, name in ((frp_ui.messagebox, "askyesno"), (frp_ui.messagebox, "showerror"),
+                             (frp_ui.os, "startfile"), (frp_ui, "spawn_background")):
+            patcher = patch.object(target, name, create=True)
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
+        self.saved = []
+        self.config = {"local_client": {"token": "t"}, "files": {"auto_start": False, "shares": [], "mounts": []}}
+
+    def ui(self):
+        ui = frp_ui.FrpUi.__new__(frp_ui.FrpUi)
+        ui.config = {}
+        ui.root = Mock()
+        ui.log = Mock()
+        ui.post_ui = lambda callback: callback()
+        ui.local_action_lock = threading.Lock()
+        return ui
+
+    def inline(self):
+        return patch.object(frp_ui.threading, "Thread",
+                            side_effect=lambda target, args, daemon: Mock(start=lambda: target(*args)))
+
+    def test_double_click_mounts_with_derived_entry_and_opens_drive(self):
+        mounted = {"Z:\\": False}
+        def save(config):
+            self.saved.append(json.loads(json.dumps(config)))
+            mounted["Z:\\"] = True  # the background applies the new mount
+        with patch.object(frp_ui, "winfsp_installed", return_value=True), \
+                patch.object(frp_ui, "load_config", side_effect=lambda: json.loads(json.dumps(self.config))), \
+                patch.object(frp_ui, "save_config", side_effect=save), \
+                patch.object(frp_ui, "validate_files"), \
+                patch.object(frp_ui, "frp_supervisor_processes", return_value=[{"ProcessId": 1}]), \
+                patch("file_sharing.os.path.exists", return_value=False), \
+                patch.object(frp_ui.os.path, "exists", side_effect=lambda path: mounted.get(path, False)), \
+                patch.object(frp_ui.time, "sleep"), self.inline():
+            self.ui().open_remote_share({"name": "wfh-files-jupitor-share", "label": "jupitor-share", "service": "FILE"})
+        mount = self.saved[0]["files"]["mounts"][0]
+        self.assertEqual((mount["share_name"], mount["drive"], mount["credentials"]), ("jupitor-share", "Z:", "derived"))
+        self.assertTrue(self.saved[0]["files"]["auto_start"])
+        self.startfile.assert_called_once_with("Z:\\")
+        self.askyesno.assert_not_called()
+
+    def test_already_mounted_share_just_opens(self):
+        self.config["files"].update(auto_start=True, mounts=[{"name": "j-remote", "share_name": "jupitor-share", "drive": "Y:"}])
+        with patch.object(frp_ui, "winfsp_installed", return_value=True), \
+                patch.object(frp_ui, "load_config", side_effect=lambda: json.loads(json.dumps(self.config))), \
+                patch.object(frp_ui, "save_config") as save, \
+                patch.object(frp_ui.os.path, "exists", return_value=True), self.inline():
+            self.ui().open_remote_share({"name": "wfh-files-jupitor-share", "label": "jupitor-share", "service": "FILE"})
+        save.assert_not_called()
+        self.startfile.assert_called_once_with("Y:\\")
+
+    def test_missing_winfsp_asks_once_and_declining_changes_nothing(self):
+        self.askyesno.return_value = False
+        with patch.object(frp_ui, "winfsp_installed", return_value=False), \
+                patch.object(frp_ui, "save_config") as save, self.inline():
+            self.ui().open_remote_share({"name": "wfh-files-x", "label": "x", "service": "FILE"})
+        self.askyesno.assert_called_once()
+        save.assert_not_called()

@@ -1,8 +1,6 @@
 """Folder-sharing controls, kept separate from the RDP dashboard."""
 
-import json
 import os
-import secrets
 import threading
 from tkinter import BooleanVar, Checkbutton, Entry, Frame, Label, Listbox, StringVar, Toplevel, filedialog, messagebox
 
@@ -21,15 +19,16 @@ class FilesWindow:
         shell = Frame(self.window, padx=18, pady=18, bg=host.COLORS["bg"])
         shell.pack(fill="both", expand=True)
         Label(shell, text="Shared folders", font=host.font_title, bg=host.COLORS["bg"]).pack(anchor="w")
-        Label(shell, text="Private WebDAV · P2P preferred · server relay fallback", bg=host.COLORS["bg"]).pack(anchor="w", pady=8)
+        Label(shell, text="Private WebDAV · P2P preferred · server relay fallback · credentials derived from the FRP token\n"
+              "Other computers open a share by double-clicking it in Client services; it mounts as a drive.",
+              justify="left", bg=host.COLORS["bg"]).pack(anchor="w", pady=8)
         self.list = Listbox(shell, font=host.font_mono, height=9)
         self.list.pack(fill="both", expand=True)
         row = Frame(shell, bg=host.COLORS["bg"])
         row.pack(fill="x", pady=10)
         for label, callback in (("Share folder", lambda: self.edit("shares")),
                                 ("Edit", self.edit_selected),
-                                ("Mount remote", lambda: self.edit("mounts")),
-                                ("Copy connection", self.copy_connection), ("Remove", self.remove)):
+                                ("Mount remote", lambda: self.edit("mounts")), ("Remove", self.remove)):
             host._action_button(row, label, callback, "secondary").pack(side="left", padx=(0, 6))
         self.auto = BooleanVar()
         Checkbutton(shell, text="Keep file services enabled; restore automatically at sign-in and after failures",
@@ -98,8 +97,11 @@ class FilesWindow:
         files = config.get("files", {})
         used = {item.get("port", item.get("bind_port")) for key in ("shares", "mounts") for item in files.get(key, [])}
         number = next(number for number in range(18780, 19000) if number not in used)
-        defaults = {"name": "", "username": "wfh", "password": secrets.token_urlsafe(24) if role == "shares" else "",
-                    "secret_key": secrets.token_urlsafe(32) if role == "shares" else ""}
+        defaults = {"name": ""}
+        manual = bool(original and original.get("credentials") == "manual")
+        if manual:
+            # Only legacy entries carry their own secrets; new ones derive them from the FRP token.
+            defaults.update(username="wfh", password="", secret_key="")
         if role == "shares":
             defaults.update(path="", port=str(number))
         else:
@@ -121,16 +123,6 @@ class FilesWindow:
         read_only = BooleanVar(value=bool(original and original.get("read_only", False)))
         Checkbutton(frame, text="Read only", variable=read_only).grid(row=len(defaults), column=1, sticky="w")
 
-        def paste():
-            try:
-                invite = json.loads(window.clipboard_get())
-                for key in ("share_name", "username", "password", "secret_key"):
-                    values[key].set(invite[key])
-                if not values["name"].get():
-                    values["name"].set(invite["share_name"] + "-remote")
-            except Exception:
-                messagebox.showerror("Connection", "Copy connection details from the sharing computer first.", parent=window)
-
         def save():
             try:
                 item = dict(original or {})
@@ -139,6 +131,7 @@ class FilesWindow:
                     if key in item:
                         item[key] = int(item[key])
                 item["read_only"] = read_only.get()
+                item.setdefault("credentials", "manual" if manual else "derived")
                 fresh = self.load_config()
                 entries = fresh.setdefault("files", {}).setdefault(role, [])
                 if original is None:
@@ -155,19 +148,6 @@ class FilesWindow:
 
         row = len(defaults) + 1
         self.host._action_button(frame, "Save", save, "accent").grid(row=row, column=1, sticky="e", pady=12)
-        if role == "mounts":
-            self.host._action_button(frame, "Paste connection", paste, "secondary").grid(row=row, column=0)
-
-    def copy_connection(self):
-        role, item = self.selected()
-        if role != "shares":
-            messagebox.showinfo("Connection", "Select a local share first.", parent=self.window)
-            return
-        invite = {key: item[key] for key in ("username", "password", "secret_key")}
-        invite["share_name"] = item["name"]
-        self.window.clipboard_clear()
-        self.window.clipboard_append(json.dumps(invite))
-        self.status.set("Connection details copied, including credentials. Paste on your other computer.")
 
     def remove(self):
         role, item = self.selected()

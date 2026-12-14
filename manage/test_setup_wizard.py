@@ -193,7 +193,8 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(config["extra_proxies"][0]["enabled"])
         share = config["files"]["shares"][0]
         self.assertEqual(share["path"], values["share_path"])
-        self.assertGreater(len(share["secret_key"]), 30)
+        self.assertEqual(share["credentials"], "derived")
+        self.assertNotIn("secret_key", share)
         self.assertEqual(setup_issues(config, self.root), [])
 
     def test_new_unconfigured_installation_defaults_to_optional_services_off(self):

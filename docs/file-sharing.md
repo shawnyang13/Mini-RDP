@@ -29,21 +29,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\install-files-tools
 ## 2. 在 A 电脑共享文件夹
 
 1. 打开 Manager → **Files** → **Share folder**。
-2. 填写唯一名称，例如 `home-documents`，通过 **Browse** 选择 `D:\Shared`。
-3. 保留自动生成的 WebDAV 密码和隧道密钥；本地端口默认从 `18780` 起选取。
-4. 需要禁止修改时勾选 **Read only**；默认允许读取、上传、创建目录、重命名和删除。
-5. **Save** 后自动启用持久后台管理；也可以点击 **Start**。
-6. 选中共享条目，点击 **Copy connection**，把连接信息安全地传给自己的另一台电脑。连接信息包含访问凭据，不包含 FRP Token。
+2. 填写唯一名称，例如 `home-documents`，通过 **Browse** 选择 `D:\Shared`；本地端口默认从 `18780` 起选取。
+3. 需要禁止修改时勾选 **Read only**；默认允许读取、上传、创建目录、重命名和删除。
+4. **Save** 后自动启用持久后台管理；也可以点击 **Start**。
+
+不需要复制任何连接信息：WebDAV 密码和隧道密钥由 FRP Token 和共享名称通过 HMAC-SHA256 计算得出，用同一 frps、同一 Token 的电脑都能算出相同的值，配置文件中不保存它们。因此**持有 FRP Token 即可访问所有共享**，请像保管服务器密码一样保管 Token；更换 Token 会同时更换所有共享凭据，所有电脑需要使用新 Token。
 
 共享名称在同一 frps 上应唯一。程序只监听 `127.0.0.1`，不会把 WebDAV 端口直接开放到公网或局域网。rclone 默认不跟随符号链接和目录联接。本程序不允许共享包含项目配置或文件运行目录的父目录。
 
-## 3. 在 B 电脑挂载
+## 3. 在 B 电脑打开
 
-1. 确认 B 的 Manager 已配置相同的 frps 地址、端口和 FRP Token。
-2. 打开 **Files** → **Mount remote** → **Paste connection**。
-3. 填写本机条目名称，选择空闲盘符，例如 `Z:`。
-4. 保留默认回退时间 `1000` 毫秒；**Save** 后点击 **Start**。
-5. 在资源管理器中打开 `Z:`，或选中挂载条目点击 **Open folder**。
+1. 确认 B 的 Manager 已配置相同的 frps 地址、端口和 FRP Token，并且是同一版本（凭据推导方式一致）。
+2. 在主界面 Client services 中双击 A 的共享（黄色文件夹图标）。
+3. 第一次挂载时如果没有 WinFsp，会提示通过 winget 安装（需要管理员授权一次）。
+4. WFH 自动添加一个挂载条目（空闲盘符，从 `Z:` 向前选；空闲本地端口），开启文件服务，后台应用配置后（约十几秒）挂载出盘符并在资源管理器中打开。之后再双击直接打开该盘符。
+
+也可以在 **Files** → **Mount remote** 手动添加挂载，只需填写共享名称、本地端口和盘符。
 
 访问端的 WebDAV 请求发往本机 frpc visitor；它先尝试 XTCP，超时后自动使用不监听本地端口的 STCP visitor。服务端有两个代理，均指向同一个本地 WebDAV 服务。两种隧道都启用 FRP 代理加密，frpc 与 frps 的控制连接启用 TLS。
 
@@ -87,9 +88,7 @@ Files 窗口会写入私有的 `config/frp-ui.config.json`。也可以通过现�
     "name": "home-documents",
     "path": "D:\\Shared",
     "port": 18780,
-    "username": "wfh",
-    "password": "YOUR_WEBDAV_PASSWORD",
-    "secret_key": "YOUR_TUNNEL_SECRET",
+    "credentials": "derived",
     "read_only": false
   }],
   "mounts": []
@@ -108,9 +107,7 @@ Files 窗口会写入私有的 `config/frp-ui.config.json`。也可以通过现�
     "share_name": "home-documents",
     "bind_port": 18781,
     "drive": "Z:",
-    "username": "wfh",
-    "password": "YOUR_WEBDAV_PASSWORD",
-    "secret_key": "YOUR_TUNNEL_SECRET",
+    "credentials": "derived",
     "fallback_timeout_ms": 1000,
     "read_only": false
   }]
@@ -119,7 +116,7 @@ Files 窗口会写入私有的 `config/frp-ui.config.json`。也可以通过现�
 
 一台电脑可以同时配置多个共享和挂载。本地端口不可重复，盘符必须空闲，条目名称只能包含小写字母、数字、连字符和下划线。
 
-WebDAV 密码和密钥仍保存在私有 JSON 中，请保管该文件。rclone 子进程通过环境变量接收凭据，不把密码放到命令行。生成的 FRP 配置位于 `runtime/files/frpc.toml`；Windows 下该目录限制为当前用户和 SYSTEM 访问。
+默认（`"credentials": "derived"`）不在 JSON 中保存共享密码和密钥，升级时会自动删除旧条目中保存的值。需要单独授权某个共享时，可以设为 `"credentials": "manual"` 并手动填写 `username`、`password`、`secret_key`，访问端填写相同的值。rclone 子进程通过环境变量接收凭据，不把密码放到命令行。生成的 FRP 配置位于 `runtime/files/frpc.toml`；Windows 下该目录限制为当前用户和 SYSTEM 访问。
 
 ## 命令行与排错
 

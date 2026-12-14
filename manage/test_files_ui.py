@@ -16,7 +16,7 @@ class FilesWindowTests(unittest.TestCase):
             try:
                 shared = Path(directory) / "shared"
                 shared.mkdir()
-                config = {"local_client": {}, "remote_server": {}, "files": {}}
+                config = {"local_client": {"token": "test-token"}, "remote_server": {}, "files": {}}
                 saved = []
                 def save(value):
                     saved.append(copy.deepcopy(value))
@@ -34,7 +34,7 @@ class FilesWindowTests(unittest.TestCase):
                 editor.withdraw()
                 frame = next(child for child in editor.winfo_children() if isinstance(child, Frame))
                 entries = [child for child in frame.winfo_children() if isinstance(child, Entry)]
-                for row, value in ((0, "test-share"), (4, str(shared))):
+                for row, value in ((0, "test-share"), (1, str(shared))):
                     entry = next(child for child in entries if int(child.grid_info()["row"]) == row)
                     entry.delete(0, "end")
                     entry.insert(0, value)
@@ -42,7 +42,9 @@ class FilesWindowTests(unittest.TestCase):
                               if isinstance(child, Button) and child.cget("text") == "Save")
                 button.invoke()
                 self.assertEqual(saved[0]["files"]["shares"][0]["path"], str(shared))
-                self.assertGreater(len(saved[0]["files"]["shares"][0]["secret_key"]), 30)
+                # No secrets are stored: they are derived from the FRP token.
+                self.assertEqual(saved[0]["files"]["shares"][0]["credentials"], "derived")
+                self.assertNotIn("secret_key", saved[0]["files"]["shares"][0])
                 self.assertEqual(panel.list.size(), 1)
                 self.assertFalse((Path(directory) / "app/runtime/files/frpc.toml").exists())
                 root.update_idletasks()

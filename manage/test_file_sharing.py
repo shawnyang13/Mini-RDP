@@ -130,6 +130,55 @@ class FileConfigTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class DerivedCredentialTests(unittest.TestCase):
+    def setUp(self):
+        share = tempfile.TemporaryDirectory()
+        app = tempfile.TemporaryDirectory()
+        self.addCleanup(share.cleanup)
+        self.addCleanup(app.cleanup)
+        self.share_dir, self.app_dir = Path(share.name), Path(app.name)
+
+    def config(self, token="frp-token"):
+        return {"local_client": {"token": token}, "files": {
+            "shares": [{"name": "terre-share", "path": str(self.share_dir), "port": 18780, "credentials": "derived"}],
+            "mounts": [{"name": "terre-share-remote", "share_name": "terre-share", "bind_port": 18781,
+                        "drive": "Z:", "credentials": "derived"}]}}
+
+    def test_share_and_mount_on_different_machines_agree_without_exchanging_secrets(self):
+        validated = files.validate_files(self.config(), self.app_dir)
+        share, mount = validated["shares"][0], validated["mounts"][0]
+        for key in ("username", "password", "secret_key"):
+            self.assertEqual(share[key], mount[key])
+        self.assertGreaterEqual(len(share["secret_key"]), 40)
+
+    def test_credentials_depend_on_token_and_share(self):
+        base = files.derived_credentials("a", "x")
+        self.assertNotEqual(base, files.derived_credentials("b", "x"))
+        self.assertNotEqual(base, files.derived_credentials("a", "y"))
+
+    def test_derived_entries_need_the_token(self):
+        config = self.config(token="")
+        with self.assertRaisesRegex(ValueError, "token"):
+            files.validate_files(config, self.app_dir)
+
+    def test_migration_drops_stored_secrets(self):
+        config = {"files": {"shares": [{"name": "s", "username": "wfh", "password": "p", "secret_key": "k"}],
+                            "mounts": [{"name": "m", "credentials": "manual", "password": "p", "secret_key": "k"}]}}
+        self.assertTrue(files.migrate_to_derived_credentials(config))
+        self.assertEqual(config["files"]["shares"][0], {"name": "s", "credentials": "derived"})
+        self.assertEqual(config["files"]["mounts"][0]["credentials"], "manual")
+        self.assertFalse(files.migrate_to_derived_credentials(config))
+
+    def test_auto_mount_picks_free_drive_and_port(self):
+        existing = {"shares": [{"name": "terre-share", "port": 18780}],
+                    "mounts": [{"name": "a-remote", "share_name": "a", "bind_port": 18781, "drive": "Z:"}]}
+        entry = files.auto_mount_entry(existing, "jupitor-share", exists=lambda path: path == "Y:\\")
+        self.assertEqual(entry["drive"], "X:")
+        self.assertEqual(entry["bind_port"], 18782)
+        self.assertEqual(entry["credentials"], "derived")
+        self.assertEqual(entry["name"], "jupitor-share-remote")
+
+
 @unittest.skipUnless(os.environ.get("WFH_TEST_RCLONE"), "set WFH_TEST_RCLONE for loopback WebDAV integration")
 class WebDavIntegrationTests(unittest.TestCase):
     def setUp(self):
