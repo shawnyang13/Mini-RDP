@@ -7,14 +7,18 @@ SCRIPT = r'''
 $ErrorActionPreference = 'Stop'
 $configPath = Join-Path $env:ProgramFiles 'frp\frpc.toml'
 $exePath = Join-Path $env:ProgramFiles 'frp\frpc.exe'
-if (-not (Test-Path -LiteralPath $configPath)) { exit 0 }
+# Exit 4 tells the elevated caller nothing was retired, so it never reports a false success.
+$notLegacy = if ($retire) { 4 } else { 0 }
+if (-not (Test-Path -LiteralPath $configPath)) { exit $notLegacy }
 try { $text = Get-Content -LiteralPath $configPath -Raw } catch { exit 3 }
-if ([regex]::Matches($text, '(?m)^\s*\[\[proxies\]\]').Count -ne 1) { exit 0 }
-if ($text -notmatch '(?m)^\s*name\s*=\s*"win-[ab]-rdp"\s*$') { exit 0 }
+if ([regex]::Matches($text, '(?m)^\s*\[\[proxies\]\]').Count -ne 1) { exit $notLegacy }
+# Older installers used win-a/b-rdp; install-frpc-service.ps1 now writes <MachineName>-RDP.
+$legacyNames = '(?i)^\s*name\s*=\s*"(?:win-[ab]-rdp|' + [regex]::Escape([Environment]::MachineName + '-RDP') + ')"\s*$'
+if (-not [regex]::IsMatch($text, $legacyNames, [System.Text.RegularExpressions.RegexOptions]::Multiline)) { exit $notLegacy }
 $serverMatch = [regex]::Match($text, '(?m)^\s*serverAddr\s*=\s*"([^"\r\n]+)"\s*$')
 $serverPortMatch = [regex]::Match($text, '(?m)^\s*serverPort\s*=\s*(\d+)\s*$')
 $portMatch = [regex]::Match($text, '(?m)^\s*localPort\s*=\s*(\d+)\s*$')
-if ($serverMatch.Groups[1].Value -ne $expectedServer -or [int]$serverPortMatch.Groups[1].Value -ne $expectedServerPort -or [int]$portMatch.Groups[1].Value -ne $expectedPort) { exit 0 }
+if ($serverMatch.Groups[1].Value -ne $expectedServer -or [int]$serverPortMatch.Groups[1].Value -ne $expectedServerPort -or [int]$portMatch.Groups[1].Value -ne $expectedPort) { exit $notLegacy }
 if (-not $retire) { exit 2 }
 # Disable restart triggers before stopping their processes. Preserve tasks/config
 # for rollback; never stop WFH's runtime files or unrelated FRP publishers.
@@ -66,6 +70,9 @@ def retire_legacy_frpc(config, run_command, emit):
         "} catch { exit 13 }"
     )
     code, _, _ = run_command(powershell(launcher), timeout=180)
+    if code == 4:
+        # Readable only with elevation, and not a previous installer's RDP publisher.
+        return True
     if code:
         emit('旧版 RDP 后台未能停用（授权取消或执行失败），请重试接管后再启用新隧道。')
         return False

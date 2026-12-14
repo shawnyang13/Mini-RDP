@@ -50,8 +50,17 @@ class PasswordLoginTests(unittest.TestCase):
     def test_headless_daemon_with_no_password_returns_actionable_error(self):
         code, _, error = self.login.run({}, "true", 5)
         self.assertEqual(code, 255)
-        self.assertIn("SSH login", error)
+        self.assertIn("连接设置", error)
         self.client.connect.assert_not_called()
+
+    def test_forget_does_not_wait_for_a_session_blocked_on_a_prompt(self):
+        # A session holds `lock` while the UI password dialog is open; forget runs on the UI thread.
+        with self.login.lock:
+            done = threading.Event()
+            worker = threading.Thread(target=lambda: (self.login.forget({}), done.set()))
+            worker.start()
+            self.assertTrue(done.wait(2))
+        self.store.delete.assert_called()
 
     def test_cancelled_dialog_is_not_repeated_by_polling(self):
         self.login.prompt = Mock(return_value=None)

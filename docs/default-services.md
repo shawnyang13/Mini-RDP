@@ -12,7 +12,7 @@ Client services 使用中等图标网格：蓝色电脑代表 RDP，黑色终端
 
 RDP 使用 `local_client`，SSH 使用 `extra_proxies` 中 `service: "SSH"` 的条目。`name: "auto"` 根据运行机器的主机名生成名称。`remote_port_range` 是 WFH 的配置字段：管理程序通过现有 SSH 通道查询服务器空闲端口，再让 frpc 向 frps 注册，冲突时在对应范围内重试。服务器必须放行这些端口（frps `allowPorts` 和防火墙），并配置可用的管理 SSH 登录。范围耗尽会记录错误，不会越界分配。
 
-在 Settings → 连接设置 → 高级配置的 JSON 编辑器中可修改名称、本地端口、远端范围或固定端口；固定端口需将 `auto_allocate_remote_port` 设为 `false`。SSH 条目的 `enabled: false` 可禁用 SSH；`local_client.enabled` 控制 RDP/SSH 隧道进程整体。编辑保存为草稿，通过“检查并保存连接”检查后应用。
+在 Settings → 连接设置 → 高级配置的 JSON 编辑器中可修改名称、本地端口、远端范围或固定端口；固定端口需将 `auto_allocate_remote_port` 设为 `false`。SSH 条目的 `enabled: false` 可禁用 SSH；`local_client.enabled` 控制 RDP/SSH 隧道进程整体。编辑保存为草稿，通过“检查并保存连接”检查后应用；草稿期间后台继续使用上次已应用的配置。固定端口的附加代理被服务器拒绝时只记录日志，不会牵连 RDP 隧道换端口。
 
 无连接配置的新安装默认不启用可选 SSH 转发和文件共享，可在引导中勾选。首次初始化为默认分享生成独立密码和 secret key，并保存到配置。文件守护准备启动时创建当前用户目录下的 `WFH-Share`；已有自定义路径保持不变。Shared folders → Edit 可修改目标、名称及凭据；开关对应 `files.auto_start`。`create_directory: true` 允许自动创建目标目录。要把另一台机器的分享挂成盘符，使用 Copy connection / Mount remote 指定对端和盘符。
 

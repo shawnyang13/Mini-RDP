@@ -45,7 +45,7 @@ Windows 家庭版无法作为内置 RDP 主机；组策略禁止远程桌面、�
 
 SSH 转发和文件共享可按需勾选。文件共享需要 `rclone.exe`，挂载远端盘符还需要 WinFsp；引导提供官方下载入口。默认共享目录为当前用户目录下的 `WFH-Share`。
 
-“保存草稿”允许稍后继续，不会将未确认的修改应用到后台。首次设置完成前不会自动启动服务或不断尝试连接。已有完整配置仍可直接启动。
+“保存草稿”允许稍后继续，不会将未确认的修改应用到后台：每次“检查并保存连接”后，程序在 `config\frp-ui.config.applied.json` 记录已应用配置，草稿期间后台（RDP/SSH 隧道、文件共享、supervisor）继续按这份配置运行和自动恢复，Reconnect/Disconnect 也作用于它。首次设置完成前不会自动启动服务或不断尝试连接。已有完整配置仍可直接启动。
 
 本仓库不重新实现 FRP。它使用
 [fatedier/frp](https://github.com/fatedier/frp) 官方二进制，为 Linux 公网服务器和
@@ -359,7 +359,7 @@ Settings 中的 “Enable at sign-in” 注册的是后台 supervisor，不是 M
 该计划任务在当前用户登录 Windows 时启动；supervisor 会在 daemon 异常退出后 5 秒重新拉起，
 任务自身异常退出时 Windows 也会在一分钟后重启任务。daemon 运行期间会生成
 `runtime/frpc-ui.toml`，并统一启动和监控其中配置的 RDP、SSH 等全部代理。
-启用或禁用登录启动只修改计划任务状态，不会中断当前的 `frpc` 连接。
+关闭窗口不会停止后台；要停止全部服务，请使用 Settings →“退出与重启”中的“彻底退出”，需要整体重启时用“重启（前后台）”，详见 [WFH 单实例说明](docs/wfh-single-instance.md)。启用或禁用登录启动只修改计划任务状态，不会中断当前的 `frpc` 连接。选择会保存为 `startup.enabled`：禁用后，重新打开 WFH 或 Reconnect/Disconnect 不会再自动重新注册；重新完成“检查并保存连接”或点击“Enable at sign-in”会再次启用。
 
 frpc 连接时会向 frps 上报 Windows 主机名，本项目生成的配置还会写入主机名注解作为兼容信息。
 Manager 从 `127.0.0.1:5000` 的 frps API 按 `clientID` 关联代理与客户端，因此
@@ -404,7 +404,7 @@ python -m unittest discover -s .\manage -v
 - 本地进程停止后，状态栏和该进程管理的客户端行同步显示断开，不等待远端 Dashboard 清除旧在线记录。
 - 在线判断要求 Dashboard 返回的代理名称、远程端口和在线状态一致。Dashboard 禁用或不可用时，仅显示进程运行状态，不据此确认代理在线；代理在线也不代表 RDP 登录已验证。
 - 自动分配端口保存在生成的 TOML 旁边，例如 `runtime/frpc-ui.state.json`，不再回写用户 JSON 配置。状态按服务器地址、服务器端口和代理名称匹配，并检查端口是否在当前范围内。
-- 生成的 TOML 使用 UTF-8，支持中文路径及字符串转义；配置和状态文件均通过临时文件替换，避免读取到写入一半的内容。
+- 生成的 TOML 使用 UTF-8，支持中文路径及字符串转义；配置和状态文件均通过临时文件替换，避免读取到写入一半的内容；目标文件正被其他进程读取导致 Windows 拒绝替换时会短暂重试。附加代理（如 SSH）自动分配的远端端口与 RDP 端口一起保存在 `frpc-ui.state.json`，管理 SSH 暂时无法登录时沿用上次端口启动，不再阻止 RDP 隧道。
 - 回归测试中的 TOML 解析检查需要 Python 3.11 或更高版本。
 
 ## 私有文件夹共享（WebDAV / P2P 优先）

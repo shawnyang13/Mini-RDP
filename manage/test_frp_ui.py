@@ -857,3 +857,253 @@ class ServiceActionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFixTests(unittest.TestCase):
+    def local(self, **extra):
+        local = {"name": "host-RDP", "server_addr": "127.0.0.1", "server_port": 7000, "token": "token",
+                 "local_port": 3389, "auto_allocate_remote_port": True, "remote_port_range": [63380, 63381],
+                 "remote_port": 63380, "frpc_path": sys.executable,
+                 "config_path": ".\\runtime\\frpc-ui.toml", "log_path": ".\\runtime\\frpc-ui.log"}
+        local.update(extra)
+        return local
+
+    def ssh_proxy(self, **extra):
+        proxy = {"name": "host-SSH", "service": "SSH", "type": "tcp", "enabled": True,
+                 "local_ip": "127.0.0.1", "local_port": 22, "auto_allocate_remote_port": True,
+                 "remote_port_range": [6000, 6010], "remote_port": None}
+        proxy.update(extra)
+        return proxy
+
+    def test_ui_queue_survives_a_failing_callback(self):
+        ui = frp_ui.FrpUi.__new__(frp_ui.FrpUi)
+        ui.closed = False
+        ui.config = {}
+        ui.ui_queue = frp_ui.queue.Queue()
+        ui.root = Mock()
+        ui.root.winfo_exists.return_value = True
+        ui.log_list = Mock()
+        ran = []
+        ui.post_ui(lambda: {}["missing"])
+        ui.post_ui(lambda: ran.append(True))
+        with patch.object(frp_ui, "daemon_log"):
+            ui.drain_ui_queue()
+        self.assertEqual(ran, [True])
+        self.assertFalse(ui.closed)
+        ui.root.after.assert_called_once()
+
+    def test_proxy_failure_names_are_exact(self):
+        tail = "[w] [client/control.go:1] [abc] [host-ssh] start error: port already used\n"
+        self.assertEqual(frp_ui.proxy_failure_names(tail, ["host-RDP", "host-SSH"]), ["host-SSH"])
+        self.assertIsNone(frp_ui.proxy_failure_names("all good", ["host-RDP"]))
+        self.assertEqual(frp_ui.proxy_failure_names("start error: unknown", ["host-RDP"]), [])
+
+    @patch("frp_ui.subprocess.Popen")
+    def test_fixed_port_extra_failure_keeps_rdp_port_and_process(self, popen):
+        config = {"local_client": self.local(),
+                  "extra_proxies": [self.ssh_proxy(auto_allocate_remote_port=False, remote_port=6000)]}
+        process = Mock(pid=7)
+        process.poll.return_value = None
+        popen.return_value = process
+        manager = frp_ui.FrpcDaemon(config, lambda _: None, persist_allocations=False, run_monitor=False)
+        manager.write_config = Mock(return_value="frpc-ui.toml")
+        manager.last_extra_proxies = frp_ui.validated_extra_proxies(config)
+        manager.managed_pids = Mock(return_value=[])
+        manager.is_remote_port_active = Mock(return_value=False)
+        manager.log_lines = Mock(side_effect=[[], ["[host-ssh] start error: port already used"]])
+        original_write = manager.write_config
+
+        def write():
+            manager.last_extra_proxies = frp_ui.validated_extra_proxies(config)
+            return original_write()
+        manager.write_config = write
+        with patch.object(frp_ui.time, "time", side_effect=[0, 100]), patch.object(frp_ui.time, "sleep"):
+            launched = manager._launch()
+        self.assertIs(launched, process)
+        self.assertEqual(manager.blocked_ports, set())
+        self.assertEqual(config["local_client"]["remote_port"], 63380)
+
+    def test_extra_port_lookup_failure_reuses_saved_port(self):
+        config = {"local_client": self.local(), "extra_proxies": [self.ssh_proxy()]}
+        manager = frp_ui.FrpcDaemon(config, lambda _: None, persist_allocations=False, run_monitor=False)
+        manager.extra_allocations["host-SSH"] = 6003
+        with patch("frp_ui.RemoteServer.used_ports", side_effect=RuntimeError("SSH 需要密码")):
+            proxies = manager.allocated_extra_proxies()
+        self.assertEqual([(p["name"], p["remote_port"]) for p in proxies], [("host-SSH", 6003)])
+
+    def test_extra_port_lookup_failure_without_history_skips_only_that_proxy(self):
+        config = {"local_client": self.local(), "extra_proxies": [self.ssh_proxy()]}
+        manager = frp_ui.FrpcDaemon(config, lambda _: None, persist_allocations=False, run_monitor=False)
+        with patch("frp_ui.RemoteServer.used_ports", side_effect=RuntimeError("down")):
+            self.assertEqual(manager.allocated_extra_proxies(), [])
+
+    def test_extra_allocations_survive_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = {"local_client": self.local(config_path=str(Path(directory) / "frpc-ui.toml")),
+                      "extra_proxies": [self.ssh_proxy()]}
+            first = frp_ui.FrpcDaemon(config, lambda _: None, run_monitor=False)
+            with patch("frp_ui.RemoteServer.used_ports", return_value={6000}):
+                first.allocated_extra_proxies()
+            second = frp_ui.FrpcDaemon(json.loads(json.dumps(config)), lambda _: None, run_monitor=False)
+            second.restore_allocation()
+            self.assertEqual(second.extra_allocations, {"host-SSH": 6001})
+            self.assertEqual(second.config["local_client"]["remote_port"], 63380)
+
+    def test_atomic_write_retries_when_target_is_briefly_locked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "state.json"
+            real_replace = os.replace
+            calls = []
+
+            def flaky(source, destination):
+                calls.append(1)
+                if len(calls) < 3:
+                    raise PermissionError(5, "Access is denied")
+                real_replace(source, destination)
+            with patch.object(frp_ui.os, "replace", side_effect=flaky), patch.object(frp_ui.time, "sleep"):
+                frp_ui.atomic_write_text(target, "{}")
+            self.assertEqual(target.read_text(encoding="utf-8"), "{}")
+            self.assertEqual(len(calls), 3)
+
+    def test_background_children_unpack_independently_and_detach(self):
+        options = frp_ui.background_popen_options()
+        self.assertEqual(options["env"]["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+        if os.name == "nt":
+            self.assertTrue(options["creationflags"] & subprocess.DETACHED_PROCESS)
+
+    def test_disabled_sign_in_startup_is_not_re_enabled(self):
+        ui = frp_ui.FrpUi.__new__(frp_ui.FrpUi)
+        ui.config = {"startup": {"enabled": False}}
+        ui.configuration_ready = Mock(return_value=True)
+        ui.enable_startup = Mock()
+        ui.apply_persistent_services()
+        ui.enable_startup.assert_not_called()
+        ui.apply_persistent_services(force=True)
+        ui.enable_startup.assert_called_once()
+
+
+class BackgroundLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        project = patch.object(frp_ui, "PROJECT_DIR", Path(self.temp.name))
+        project.start()
+        self.addCleanup(project.stop)
+
+    def test_quit_request_only_addresses_supervisors_started_before_it(self):
+        self.assertFalse(frp_ui.background_quit_requested(0))
+        request = frp_ui.request_background_quit()
+        self.assertTrue(frp_ui.background_quit_requested(request["requested"] - 10))
+        self.assertFalse(frp_ui.background_quit_requested(request["requested"] + 1))
+        with patch.object(frp_ui.time, "time", return_value=request["requested"] + frp_ui.CONTROL_REQUEST_TTL + 1):
+            self.assertFalse(frp_ui.background_quit_requested(0))
+        frp_ui.clear_background_request()
+        self.assertFalse(frp_ui.background_quit_requested(0))
+
+    def test_supervisor_exits_cleanly_on_quit_request(self):
+        with patch.object(frp_ui, "acquire_windows_mutex", return_value=(None, False)), \
+                patch.object(frp_ui, "close_windows_handle"), \
+                patch.object(frp_ui, "load_background_config", return_value={}), \
+                patch.object(frp_ui, "daemon_log") as log, \
+                patch.object(frp_ui.ServiceSupervisor, "tick",
+                             side_effect=lambda _config: frp_ui.request_background_quit()) as tick, \
+                patch.object(frp_ui.time, "sleep"):
+            self.assertIsNone(frp_ui.run_supervisor({}))
+        tick.assert_called_once()
+        self.assertIn("exiting on request", log.call_args.args[1])
+
+    def controller(self):
+        return frp_ui.BackgroundController({"local_client": {}}, Mock(), wait=Mock())
+
+    def test_shutdown_asks_supervisor_first_then_stops_files_and_daemon(self):
+        state = {"supervisor": [10], "files": [20], "daemon": [30]}
+        order = []
+
+        def quit_request():
+            order.append("quit")
+            state["supervisor"] = []
+        def files_stop(force):
+            order.append(("files", force))
+            state["files"] = []
+        killer = Mock()
+        killer.managed_pids.return_value = []
+        killer.terminate_pid.side_effect = lambda pid, allow_elevation: order.append(("kill", pid)) or ""
+        with patch.object(frp_ui, "frp_supervisor_processes", side_effect=lambda: [{"ProcessId": p} for p in state["supervisor"]]), \
+                patch.object(frp_ui, "frp_files_processes", side_effect=lambda: [{"ProcessId": p} for p in state["files"]]), \
+                patch.object(frp_ui, "frp_daemon_processes", side_effect=lambda: [{"ProcessId": p} for p in state["daemon"]]), \
+                patch.object(frp_ui, "request_background_quit", side_effect=quit_request), \
+                patch.object(frp_ui, "FrpcDaemon", return_value=killer), \
+                patch.object(frp_ui, "FileManager") as manager, \
+                patch.object(frp_ui, "StartupManager") as startup:
+            manager.return_value.stop.side_effect = files_stop
+            killer.terminate_pid.side_effect = lambda pid, allow_elevation: (order.append(("kill", pid)), state["daemon"].clear(), "")[2]
+            errors = self.controller().shutdown()
+        self.assertEqual(errors, [])
+        self.assertEqual(order, ["quit", ("files", True), ("kill", 30)])
+        startup.return_value.stop_task.assert_not_called()
+
+    def test_unresponsive_supervisor_is_stopped_via_task_then_killed(self):
+        state = {"supervisor": [10]}
+        killer = Mock()
+        killer.managed_pids.return_value = []
+        killer.terminate_pid.side_effect = lambda pid, allow_elevation: (state["supervisor"].clear(), "")[1]
+        with patch.object(frp_ui, "frp_supervisor_processes", side_effect=lambda: [{"ProcessId": p} for p in state["supervisor"]]), \
+                patch.object(frp_ui, "frp_files_processes", return_value=[]), \
+                patch.object(frp_ui, "frp_daemon_processes", return_value=[]), \
+                patch.object(frp_ui, "FrpcDaemon", return_value=killer), \
+                patch.object(frp_ui.time, "monotonic", side_effect=[0] + [100] * 10), \
+                patch.object(frp_ui, "StartupManager") as startup:
+            errors = self.controller().shutdown()
+        self.assertEqual(errors, [])
+        startup.return_value.stop_task.assert_called_once()
+        killer.terminate_pid.assert_called_once_with(10, allow_elevation=False)
+        self.assertFalse(frp_ui.control_path().exists())
+
+    def ui(self, supervisor, task_info, startup_enabled=True):
+        ui = frp_ui.FrpUi.__new__(frp_ui.FrpUi)
+        ui.config = {"startup": {"enabled": startup_enabled}}
+        ui.log = Mock()
+        ui.post_ui = Mock()
+        ui.background_text = Mock()
+        ui.startup = Mock()
+        ui.startup.is_supported.return_value = True
+        ui.startup._task_info.return_value = task_info
+        ui.startup.task_matches_current_program.side_effect = lambda info: bool(info and info.get("ok"))
+        ui.apply_persistent_services = Mock()
+        snapshot = {"supervisor": supervisor, "daemon": [2] if supervisor else [], "files": []}
+        return ui, patch.object(frp_ui.BackgroundController, "snapshot", return_value=snapshot)
+
+    def test_ui_attaches_to_running_background_without_touching_it(self):
+        ui, snap = self.ui([1], {"ok": True})
+        with snap:
+            ui.attach_background()
+        ui.apply_persistent_services.assert_not_called()
+        self.assertIn("不重新启动", ui.log.call_args.args[0])
+
+    def test_ui_registers_task_only_when_missing_or_for_another_program(self):
+        for info in (None, {"ok": False}):
+            ui, snap = self.ui([1], info)
+            with snap:
+                ui.attach_background()
+            ui.apply_persistent_services.assert_called_once()
+
+    def test_ui_starts_background_when_none_is_running(self):
+        ui, snap = self.ui([], None)
+        with snap:
+            ui.attach_background()
+        ui.apply_persistent_services.assert_called_once()
+
+    def test_task_match_uses_current_supervisor_command(self):
+        manager = frp_ui.StartupManager({})
+        command = frp_ui.application_command("--supervisor")
+        info = {"execute": command[0], "arguments": subprocess.list2cmdline(command[1:])}
+        self.assertTrue(manager.task_matches_current_program(info))
+        self.assertFalse(manager.task_matches_current_program({**info, "execute": r"C:\old\WFH.exe"}))
+        self.assertFalse(manager.task_matches_current_program(None))
+
+    def test_restart_relaunches_ui_after_this_process_exits(self):
+        with patch.object(frp_ui.subprocess, "Popen") as popen, patch.object(frp_ui.threading, "Thread"):
+            frp_ui.spawn_ui_after_exit()
+        command = popen.call_args.args[0]
+        self.assertEqual(command[-2:], ["--after-pid", str(os.getpid())])
+        self.assertEqual(popen.call_args.kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"], "1")

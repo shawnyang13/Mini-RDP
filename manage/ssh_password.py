@@ -141,18 +141,21 @@ class PasswordLogin:
     def __init__(self, store=None):
         self.store = store or PasswordStore()
         self.prompt = None
+        # `lock` serializes SSH sessions and may be held while a UI prompt is open;
+        # `state_lock` guards cached passwords so the UI thread never waits on a session.
         self.lock = threading.Lock()
+        self.state_lock = threading.Lock()
         self.passwords = {}
         self.dismissed = set()
         self.known_hosts = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WFH" / "ssh_known_hosts"
 
     def reset(self):
-        with self.lock:
+        with self.state_lock:
             self.dismissed.clear()
 
     def forget(self, remote):
         target = credential_target(endpoint(remote))
-        with self.lock:
+        with self.state_lock:
             self.store.delete(target)
             self.passwords.pop(target, None)
             self.dismissed.add(target)
@@ -168,19 +171,21 @@ class PasswordLogin:
     def _run(self, address, command, timeout):
         host, port, username = address
         target = credential_target(address)
-        if target in self.dismissed:
-            return 255, "", "SSH 登录已暂停；可在 Settings > SSH login 重试。"
-        password = self.passwords.get(target) or self.store.read(target)
+        with self.state_lock:
+            if target in self.dismissed:
+                return 255, "", "SSH 登录已暂停；可在“连接设置”中重试 SSH 登录。"
+            password = self.passwords.get(target) or self.store.read(target)
         for attempt in range(2):
             remember = False
             prompted = False
             if not password:
                 if not self.prompt or target in self.dismissed:
-                    return 255, "", "SSH 需要密码。请打开 WFH，在 Settings 中点击 SSH login。"
+                    return 255, "", "SSH 需要密码。请打开 WFH，在“连接设置”中测试 SSH 登录。"
                 answer = self.prompt("password", address)
                 if not answer:
-                    self.dismissed.add(target)
-                    return 255, "", "SSH 密码登录已取消；可在 Settings > SSH login 重试。"
+                    with self.state_lock:
+                        self.dismissed.add(target)
+                    return 255, "", "SSH 密码登录已取消；可在“连接设置”中重试 SSH 登录。"
                 password, remember = answer
                 prompted = True
             client = paramiko.SSHClient()
@@ -195,26 +200,30 @@ class PasswordLogin:
                                allow_agent=False, look_for_keys=False, timeout=timeout,
                                banner_timeout=timeout, auth_timeout=timeout)
                 if prompted:
-                    if remember:
-                        self.store.write(target, username, password)
-                        self.passwords.pop(target, None)
-                    else:
-                        self.store.delete(target)
-                        self.passwords[target] = password
+                    with self.state_lock:
+                        if remember:
+                            self.store.write(target, username, password)
+                            self.passwords.pop(target, None)
+                        else:
+                            self.store.delete(target)
+                            self.passwords[target] = password
                 return read_command(client, command, timeout)
             except paramiko.AuthenticationException:
-                self.passwords.pop(target, None)
-                self.store.delete(target)
-                password = None
-                if prompted or attempt:
-                    self.dismissed.add(target)
-                    return 255, "", "SSH 密码认证失败。请检查密码和服务器密码登录设置，再点击 SSH login。"
+                with self.state_lock:
+                    self.passwords.pop(target, None)
+                    self.store.delete(target)
+                    password = None
+                    if prompted or attempt:
+                        self.dismissed.add(target)
+                        return 255, "", "SSH 密码认证失败。请检查密码和服务器密码登录设置，再在“连接设置”中重试。"
             except HostNotConfirmed:
-                self.dismissed.add(target)
+                with self.state_lock:
+                    self.dismissed.add(target)
                 raise
             except (OSError, paramiko.SSHException):
                 if prompted:
-                    self.dismissed.add(target)
+                    with self.state_lock:
+                        self.dismissed.add(target)
                 raise
             finally:
                 client.close()

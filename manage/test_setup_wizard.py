@@ -131,6 +131,31 @@ class SetupTests(unittest.TestCase):
         start.assert_not_called()
         files.assert_not_called()
 
+    def test_saved_draft_keeps_background_on_last_applied_config(self):
+        draft = copy.deepcopy(self.config)
+        draft.update(setup_pending=True)
+        draft["local_client"]["server_addr"] = "draft.test"
+        applied = copy.deepcopy(self.config)
+        with patch("frp_ui.load_config", return_value=draft), \
+                patch("frp_ui.read_applied_config", return_value=applied):
+            self.assertEqual(frp_ui.load_background_config()["local_client"]["server_addr"], "server.test")
+        with patch("frp_ui.load_config", return_value=draft), \
+                patch("frp_ui.read_applied_config", return_value=None):
+            self.assertTrue(frp_ui.load_background_config()["setup_pending"])
+
+    def test_save_config_records_applied_snapshot_only_when_confirmed(self):
+        private = self.root / "config" / "frp-ui.config.json"
+        with patch("frp_ui.active_config_path", return_value=private):
+            draft = copy.deepcopy(self.config)
+            draft["setup_pending"] = True
+            frp_ui.save_config(draft)
+            self.assertFalse(frp_ui.applied_config_path().exists())
+            frp_ui.save_config(self.config)
+            self.assertEqual(frp_ui.applied_config_path().name, "frp-ui.config.applied.json")
+            self.assertEqual(frp_ui.read_applied_config()["local_client"]["server_addr"], "server.test")
+            frp_ui.save_config(draft)
+            self.assertFalse(frp_ui.read_applied_config().get("setup_pending"))
+
     def test_incomplete_ui_skips_remote_poll_and_startup_registration(self):
         ui = frp_ui.FrpUi.__new__(frp_ui.FrpUi)
         ui.config = {"setup_pending": True}
@@ -190,6 +215,7 @@ class SetupTests(unittest.TestCase):
         daemon = frp_ui.FrpcDaemon(self.config, Mock(), run_monitor=False)
         daemon.run_monitor = True
         with patch("frp_ui.load_config", return_value=draft), \
+                patch("frp_ui.read_applied_config", return_value=None), \
                 patch.object(daemon, "stop_process") as stop, \
                 patch("frp_ui.subprocess.Popen") as launch:
             daemon.reload_service_settings()

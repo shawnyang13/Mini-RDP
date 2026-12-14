@@ -141,6 +141,65 @@ def save_config(config):
     content = json.dumps(config, indent=2) + "\n"
     config_path = active_config_path()
     atomic_write_text(config_path, content)
+    if not config.get("setup_pending"):
+        atomic_write_text(applied_config_path(), content)
+
+
+def applied_config_path():
+    """Last configuration confirmed by setup; background services keep using it while a draft is pending."""
+    path = active_config_path()
+    return path.with_name(path.name.removesuffix(".json") + ".applied.json")
+
+
+def read_applied_config():
+    try:
+        with applied_config_path().open("r", encoding="utf-8-sig") as f:
+            applied = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return applied if isinstance(applied, dict) and not applied.get("setup_pending") else None
+
+
+def load_background_config():
+    """Configuration for daemons: a saved draft must not stop already-applied services."""
+    config = load_config()
+    if not config.get("setup_pending"):
+        return config
+    return read_applied_config() or config
+
+
+def ensure_applied_snapshot():
+    """Installations from before the snapshot existed: record the current confirmed config once."""
+    if not active_config_path().exists() or applied_config_path().exists():
+        return
+    config = load_config()
+    if not config.get("setup_pending"):
+        try:
+            atomic_write_text(applied_config_path(), json.dumps(config, indent=2) + "\n")
+        except OSError:
+            pass
+
+
+def patch_applied_config(update):
+    """Apply an explicit service action (e.g. Reconnect) to the applied snapshot during a draft."""
+    applied = read_applied_config()
+    if applied is None:
+        return False
+    update(applied)
+    atomic_write_text(applied_config_path(), json.dumps(applied, indent=2) + "\n")
+    return True
+
+
+def replace_with_retry(source, target, attempts=10, delay=0.05):
+    # Windows refuses to replace a file another process has open without FILE_SHARE_DELETE.
+    for attempt in range(attempts):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay * (attempt + 1))
 
 
 def atomic_write_text(config_path, content):
@@ -150,7 +209,7 @@ def atomic_write_text(config_path, content):
     with CONFIG_LOCK:
         try:
             temp_path.write_text(content, encoding="utf-8")
-            os.replace(temp_path, config_path)
+            replace_with_retry(temp_path, config_path)
         finally:
             try:
                 temp_path.unlink()
@@ -160,6 +219,22 @@ def atomic_write_text(config_path, content):
 
 def toml_string(value):
     return json.dumps(str(value), ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+PROXY_FAILURE_MARKERS = ("port not allowed", "port already used", "start error")
+
+
+def proxy_failure_names(lower_tail, names):
+    """Names of proxies whose start failed; [] when a failure has no proxy name; None when nothing failed."""
+    failed_lines = [line for line in lower_tail.splitlines() if any(m in line for m in PROXY_FAILURE_MARKERS)]
+    if not failed_lines:
+        return None
+    failed = []
+    for name in names:
+        bracketed = f"[{name.lower()}]"
+        if any(bracketed in line for line in failed_lines) and name not in failed:
+            failed.append(name)
+    return failed
 
 
 def proxy_is_online(clients, name, port):
@@ -401,6 +476,62 @@ def frp_supervisor_processes():
         if script_path in str(item.get("CommandLine") or "").lower()
         and "--supervisor" in str(item.get("CommandLine") or "").lower()
     ]
+
+
+def frp_files_processes():
+    if os.name != "nt":
+        return []
+    if FROZEN:
+        return [
+            item
+            for item in windows_processes_by_name(Path(sys.executable).name)
+            if "--files-daemon" in str(item.get("CommandLine") or "").lower()
+            and os.path.normcase(str(item.get("ExecutablePath") or "")) == os.path.normcase(sys.executable)
+        ]
+    script_path = str(Path(__file__).resolve()).lower()
+    processes = windows_processes_by_name("python.exe") + windows_processes_by_name("pythonw.exe")
+    return [
+        item
+        for item in processes
+        if script_path in str(item.get("CommandLine") or "").lower()
+        and "--files-daemon" in str(item.get("CommandLine") or "").lower()
+    ]
+
+
+def process_ids(items):
+    return sorted({int(item["ProcessId"]) for item in items if item.get("ProcessId")} - {os.getpid()})
+
+
+CONTROL_REQUEST_TTL = 120
+
+
+def control_path():
+    return PROJECT_DIR / "runtime" / "wfh-control.json"
+
+
+def request_background_quit():
+    request = {"action": "quit", "id": secrets.token_hex(8), "requested": time.time()}
+    atomic_write_text(control_path(), json.dumps(request))
+    return request
+
+
+def clear_background_request():
+    try:
+        control_path().unlink()
+    except FileNotFoundError:
+        pass
+
+
+def background_quit_requested(started):
+    """A quit request addressed to a supervisor started at `started` (never a later one)."""
+    try:
+        request = json.loads(control_path().read_text(encoding="utf-8"))
+        requested = float(request.get("requested", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    now = time.time()
+    return (request.get("action") == "quit" and started <= requested <= now + 5
+            and now - requested <= CONTROL_REQUEST_TTL)
 
 
 def acquire_windows_mutex(name):
@@ -653,6 +784,40 @@ def application_command(mode):
     return [pythonw_path(), str(Path(__file__).resolve()), mode]
 
 
+def background_popen_options():
+    """Spawn options for long-lived WFH helpers that must outlive the launching UI."""
+    environment = os.environ.copy()
+    # A one-file child must unpack its own bundle; the parent's _MEI dir disappears when it exits.
+    environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    return {"cwd": str(PROJECT_DIR), "env": environment, "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True,
+            "creationflags": creationflags}
+
+
+def spawn_ui_after_exit():
+    """Relaunch the UI once this process has left the single-instance registry."""
+    command = application_command("--after-pid") + [str(os.getpid())]
+    process = subprocess.Popen(command, **background_popen_options())
+    threading.Thread(target=process.wait, daemon=True).start()
+    return process
+
+
+def wait_for_process_exit(pid, timeout=30):
+    try:
+        psutil.Process(int(pid)).wait(timeout=timeout)
+    except (psutil.NoSuchProcess, psutil.TimeoutExpired, ValueError):
+        pass
+
+
+def spawn_background(mode):
+    process = subprocess.Popen(application_command(mode), **background_popen_options())
+    threading.Thread(target=process.wait, daemon=True).start()
+    return process
+
+
 def unique_rdp_services(clients):
     """One RDP entry per known machine; retain the chosen proxy's actual routing."""
     entries, hosts = [], {}
@@ -720,7 +885,9 @@ class StartupManager:
             "state = [string]$task.State; "
             "enabled = [bool]$task.Settings.Enabled; "
             "restart_count = [int]$task.Settings.RestartCount; "
-            "restart_interval = [string]$task.Settings.RestartInterval "
+            "restart_interval = [string]$task.Settings.RestartInterval; "
+            "execute = [string](@($task.Actions)[0].Execute); "
+            "arguments = [string](@($task.Actions)[0].Arguments) "
             "} | ConvertTo-Json -Compress"
         )
         code, stdout, stderr = self._powershell(script, timeout=10)
@@ -815,6 +982,22 @@ class StartupManager:
         name = self._powershell_quote(self.task_name())
         script = "$ErrorActionPreference = 'Stop'; " f"Start-ScheduledTask -TaskName {name}"
         return self._powershell(script, timeout=15)
+
+    def stop_task(self):
+        """Stop the running task instance; a manual stop is not a failure, so no automatic restart."""
+        if not self.is_supported():
+            return 0, "", ""
+        name = self._powershell_quote(self.task_name())
+        script = ("$ErrorActionPreference = 'Stop'; "
+                  f"if (Get-ScheduledTask -TaskName {name} -ErrorAction SilentlyContinue) "
+                  f"{{ Stop-ScheduledTask -TaskName {name} }}")
+        return self._powershell(script, timeout=20)
+
+    def task_matches_current_program(self, task_info):
+        command = application_command("--supervisor")
+        return (bool(task_info)
+                and os.path.normcase(str(task_info.get("execute") or "")) == os.path.normcase(command[0])
+                and str(task_info.get("arguments") or "") == subprocess.list2cmdline(command[1:]))
 
     def enable(self):
         if not self.is_supported():
@@ -1051,7 +1234,7 @@ class FrpcDaemon:
                            "extra_proxies": config.get("extra_proxies", [])}, sort_keys=True)
 
     def reload_service_settings(self):
-        fresh = load_config()
+        fresh = load_background_config()
         if fresh.get("setup_pending"):
             return
         snapshot = self.service_settings(fresh)
@@ -1174,25 +1357,52 @@ class FrpcDaemon:
         except (RuntimeError, ValueError, OSError):
             return False
 
-    def save_allocation(self, port):
+    def state_path(self):
+        return self.config_path().with_suffix(".state.json")
+
+    def read_allocation_state(self):
+        """Saved allocations, only when they belong to the current client and server."""
+        try:
+            local = validated_local_client(self.config)
+            state = json.loads(self.state_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return {}
+        if not isinstance(state, dict) or any(state.get(key) != local[key] for key in ("name", "server_addr", "server_port")):
+            return {}
+        return state
+
+    def write_allocation_state(self, remote_port=None, extra_ports=None):
         local = validated_local_client(self.config)
-        state = {"name": local["name"], "server_addr": local["server_addr"],
-                 "server_port": local["server_port"], "remote_port": port}
-        atomic_write_text(self.config_path().with_suffix(".state.json"), json.dumps(state))
+        state = self.read_allocation_state()
+        state.update({"name": local["name"], "server_addr": local["server_addr"],
+                      "server_port": local["server_port"]})
+        if remote_port is not None:
+            state["remote_port"] = remote_port
+        if extra_ports is not None:
+            state["extra_ports"] = dict(extra_ports)
+        atomic_write_text(self.state_path(), json.dumps(state))
+
+    def save_allocation(self, port):
+        self.write_allocation_state(remote_port=port)
 
     def restore_allocation(self):
         local = validated_local_client(self.config)
-        if not local["auto_allocate_remote_port"]:
+        state = self.read_allocation_state()
+        extra = state.get("extra_ports")
+        if isinstance(extra, dict):
+            for name, port in extra.items():
+                try:
+                    self.extra_allocations.setdefault(str(name), int(port))
+                except (TypeError, ValueError):
+                    pass
+        if not local["auto_allocate_remote_port"] or "remote_port" not in state:
             return
         try:
-            state = json.loads(self.config_path().with_suffix(".state.json").read_text(encoding="utf-8"))
-            if not isinstance(state, dict) or any(state.get(key) != local[key] for key in ("name", "server_addr", "server_port")):
-                return
             port = optional_port(state, "remote_port")
             start, end = local["remote_port_range"]
             if port is None or start <= port <= end:
                 self.config["local_client"]["remote_port"] = port
-        except (OSError, ValueError, TypeError):
+        except (ValueError, TypeError):
             pass
 
     def log_lines(self):
@@ -1220,14 +1430,27 @@ class FrpcDaemon:
         proxies = validated_extra_proxies(self.config)
         reserved = {validated_local_client(self.config)["remote_port"]}
         reserved.update(p["remote_port"] for p in proxies if not p["auto_allocate_remote_port"])
+        skipped = []
         for proxy in proxies:
             if not proxy["auto_allocate_remote_port"]:
                 continue
             name = proxy["name"]
             start, end = proxy["remote_port_range"]
             blocked = self.extra_blocked_ports.setdefault(name, set())
-            used = RemoteServer(self.config).used_ports(start, end) | reserved
             preferred = self.extra_allocations.get(name, proxy["remote_port"])
+            try:
+                used = RemoteServer(self.config).used_ports(start, end) | reserved
+            except (RuntimeError, OSError, ValueError) as exc:
+                # The management SSH login must not keep RDP down: reuse the last working port.
+                if preferred is not None and start <= preferred <= end and preferred not in reserved | blocked:
+                    proxy["remote_port"] = preferred
+                    self.extra_allocations[name] = preferred
+                    reserved.add(preferred)
+                    self.log(f"{name}: remote port lookup failed ({exc}); reusing port {preferred}.")
+                    continue
+                self.log(f"{name}: remote port lookup failed ({exc}); starting without this proxy.")
+                skipped.append(name)
+                continue
             candidates = list(range(start, end + 1))
             if preferred in candidates:
                 candidates.remove(preferred)
@@ -1240,10 +1463,16 @@ class FrpcDaemon:
             if chosen is None:
                 raise RuntimeError(f"{name}: no free remote port in {start}-{end}")
             proxy["remote_port"] = chosen
+            if self.extra_allocations.get(name) != chosen:
+                self.log(f"{name}: allocated remote port {chosen}.")
             self.extra_allocations[name] = chosen
             reserved.add(chosen)
-            self.log(f"{name}: allocated remote port {chosen}.")
-        return proxies
+        if self.persist_allocations and self.extra_allocations:
+            try:
+                self.write_allocation_state(extra_ports=self.extra_allocations)
+            except (OSError, ValueError):
+                pass
+        return [proxy for proxy in proxies if proxy["name"] not in skipped]
 
     def extra_proxies_online(self):
         proxies = validated_extra_proxies(self.config)
@@ -1256,6 +1485,7 @@ class FrpcDaemon:
     def write_config(self):
         local = validated_local_client(self.config)
         extra_proxies = self.allocated_extra_proxies()
+        self.last_extra_proxies = extra_proxies
         if local["remote_port"] is None:
             raise ValueError("local_client.remote_port must be allocated before writing frpc config")
         config_path = resolve_path(local["config_path"])
@@ -1342,18 +1572,7 @@ hostname = {toml_string(socket.gethostname())}
                     return
                 self.log(stderr or stdout or "Unable to start the frpc supervisor task; starting daemon directly.")
 
-            creationflags = 0
-            if os.name == "nt":
-                creationflags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-            process = subprocess.Popen(
-                application_command("--daemon"),
-                cwd=str(PROJECT_DIR),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
-                close_fds=True,
-            )
+            process = spawn_background("--daemon")
             self.log(f"Local frpc daemon started with pid {process.pid}.")
 
     def stop_background_daemon(self):
@@ -1386,12 +1605,7 @@ hostname = {toml_string(socket.gethostname())}
                 error = self.terminate_pid(pid, allow_elevation=False)
                 if error:
                     raise RuntimeError(error)
-            process = subprocess.Popen(
-                application_command("--daemon"), cwd=str(PROJECT_DIR),
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-            threading.Thread(target=process.wait, daemon=True).start()
+            process = spawn_background("--daemon")
             self.log(f"RDP/SSH daemon restarted with saved settings (pid {process.pid}).")
 
     def terminate_pid(self, pid, allow_elevation):
@@ -1484,7 +1698,7 @@ hostname = {toml_string(socket.gethostname())}
     def _launch(self):
         if self.run_monitor:
             try:
-                fresh = load_config()
+                fresh = load_background_config()
                 if fresh.get("setup_pending"):
                     return None
                 self.config = fresh
@@ -1527,7 +1741,13 @@ hostname = {toml_string(socket.gethostname())}
         if existing:
             self.log(f"frpc already running for this config: pid {', '.join(map(str, existing))}.")
             return None
-        config_path = self.write_config()
+        self.last_extra_proxies = []
+        try:
+            config_path = self.write_config()
+            extra_proxies = self.last_extra_proxies
+        except (RuntimeError, ValueError, OSError) as exc:
+            self.log(f"Unable to write frpc config: {exc}")
+            return None
         startupinfo = None
         if os.name == "nt":
             startupinfo = subprocess.STARTUPINFO()
@@ -1550,14 +1770,24 @@ hostname = {toml_string(socket.gethostname())}
             time.sleep(1)
         tail = self.log_tail(after=log_start)
         lower_tail = tail.lower()
-        if "port not allowed" in lower_tail or "port already used" in lower_tail or "start error" in lower_tail:
-            for name, port in self.extra_allocations.items():
-                if any(name.lower() in line and ("start error" in line or "port already used" in line
-                                                or "port not allowed" in line) for line in lower_tail.splitlines()):
-                    self.extra_blocked_ports.setdefault(name, set()).add(port)
-                    self.log(f"{name}: remote port {port} failed; retrying its configured range.")
-                    self.stop_process(process)
-                    return None
+        failures = proxy_failure_names(lower_tail, [local["name"], *(p["name"] for p in extra_proxies)])
+        if failures is not None:
+            extra_failed = [p for p in extra_proxies if p["name"] in failures]
+            rdp_failed = local["name"] in failures or not failures
+            auto_extra = [p for p in extra_failed if p["auto_allocate_remote_port"]]
+            for proxy in extra_failed:
+                if not proxy["auto_allocate_remote_port"]:
+                    self.log(f"{proxy['name']}: fixed remote port {proxy['remote_port']} was rejected; "
+                             "change it in the configuration. Other tunnels keep running.")
+            if not rdp_failed and not auto_extra:
+                return process if process.poll() is None else None
+            for proxy in auto_extra:
+                port = self.extra_allocations.get(proxy["name"], proxy["remote_port"])
+                self.extra_blocked_ports.setdefault(proxy["name"], set()).add(port)
+                self.log(f"{proxy['name']}: remote port {port} failed; retrying its configured range.")
+            if not rdp_failed:
+                self.stop_process(process)
+                return None
             self.log(f"Remote port {local['remote_port']} failed to start; trying another port.")
             self.blocked_ports.add(int(local["remote_port"]))
             if self.config.get("local_client", {}).get("auto_allocate_remote_port", False):
@@ -1782,6 +2012,8 @@ class FrpUi:
         self.server_text = StringVar(value="Server: loading...")
         self.local_text = StringVar(value="Local frpc: stopped")
         self.startup_text = StringVar(value="Service supervisor at sign-in: checking...")
+        self.background_text = StringVar(value="后台：检查中…")
+        self.background_busy = False
         self.rdp_session_text = StringVar(value="RDP session: checking...")
         self.token_text = StringVar(value=self.mask_token())
         self.frps_version_text = StringVar(value="frps: checking...")
@@ -1921,12 +2153,97 @@ class FrpUi:
             self.root.after(100, self.open_settings)
             self.root.after(7000, self.smoke_report_and_close)
         elif self.configuration_ready():
-            self.apply_persistent_services()
+            threading.Thread(target=self.attach_background, daemon=True).start()
         else:
             self.root.after(200, self.open_setup)
 
     def configuration_ready(self):
         return not self.config.get("setup_pending", False) and not setup_issues(self.config, PROJECT_DIR)
+
+    def attach_background(self):
+        """Opening the UI takes over a running background as-is; it never restarts it."""
+        controller = BackgroundController(self.config, self.log)
+        snapshot = controller.snapshot()
+        self.post_ui(lambda: self.background_text.set("后台：" + controller.describe(snapshot)))
+        if not snapshot["supervisor"]:
+            self.apply_persistent_services()
+            return
+        self.log("已接管正在运行的后台，不重新启动：" + controller.describe(snapshot) + "。")
+        if self.config.get("startup", {}).get("enabled") is False:
+            return
+        try:
+            task_info = self.startup._task_info(self.startup.task_name()) if self.startup.is_supported() else None
+        except RuntimeError as exc:
+            self.log(f"无法检查登录任务：{exc}")
+            return
+        if task_info is None or not self.startup.task_matches_current_program(task_info):
+            # Missing or pointing at another program directory: register, the only case that touches the task.
+            self.apply_persistent_services()
+
+    def refresh_background_text_async(self):
+        def work():
+            controller = BackgroundController(self.config, self.log)
+            text = "后台：" + controller.describe(controller.snapshot())
+            self.post_ui(lambda: self.background_text.set(text))
+        threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def remote_desktop_session():
+        return str(os.environ.get("SESSIONNAME", "")).upper().startswith("RDP")
+
+    def confirm_background_action(self, title, message):
+        if self.remote_desktop_session():
+            message += ("\n\n注意：你当前正通过远程桌面使用本机。"
+                        + ("退出后远程连接会断开，且无法再远程打开 WFH，需要在本机或通过其他方式重新启动。"
+                           if title == "彻底退出" else "重启期间远程连接会短暂断开，隧道恢复后可重新连接。"))
+        parent = self.settings_window if self.settings_window is not None else self.root
+        return messagebox.askyesno(title, message, icon="warning", parent=parent)
+
+    def quit_everything(self):
+        if self.background_busy:
+            return
+        if not self.confirm_background_action(
+                "彻底退出",
+                "将停止 RDP/SSH 隧道和文件共享，并关闭 WFH 界面。\n"
+                "未上传完的文件保留在缓存中，下次启动后继续。\n"
+                "登录启动设置不变：下次登录 Windows 时会自动启动。\n\n确定彻底退出吗？"):
+            return
+        self.run_background_action("quit")
+
+    def restart_everything(self):
+        if self.background_busy:
+            return
+        if not self.confirm_background_action(
+                "重启 WFH",
+                "将停止并重新启动后台（RDP/SSH 隧道、文件共享），然后重新打开 WFH 界面。\n\n确定重启吗？"):
+            return
+        self.run_background_action("restart")
+
+    def run_background_action(self, action):
+        self.background_busy = True
+        self.background_text.set("后台：正在停止…")
+        threading.Thread(target=self._background_action, args=(action,), daemon=True).start()
+
+    def _background_action(self, action):
+        controller = BackgroundController(self.config, self.log)
+        try:
+            errors = controller.shutdown()
+            if errors:
+                message = "；".join(errors)
+                self.log(f"后台未能全部停止：{message}")
+                self.post_ui(lambda: messagebox.showerror("WFH", f"后台未能全部停止：\n{message}"))
+                return
+            self.log("后台已全部停止。")
+            if action == "restart":
+                self.log(controller.start())
+                spawn_ui_after_exit()
+            self.post_ui(self.close)
+        except Exception as exc:
+            self.log(f"{'重启' if action == 'restart' else '退出'}失败：{exc}")
+            self.post_ui(lambda: messagebox.showerror("WFH", str(exc)))
+        finally:
+            self.background_busy = False
+            self.refresh_background_text_async()
 
     def update_setup_status(self):
         issues = setup_issues(self.config, PROJECT_DIR)
@@ -1962,7 +2279,8 @@ class FrpUi:
         self.token_text.set(self.mask_token())
         self.update_setup_status()
         if connect:
-            self.apply_persistent_services()
+            # Completing setup explicitly enables sign-in startup (documented behaviour).
+            self.apply_persistent_services(force=True)
             self.refresh_async()
 
     def open_files(self):
@@ -2055,7 +2373,19 @@ class FrpUi:
         self._action_button(startup_actions, "Enable at sign-in", self.enable_startup, "secondary").pack(side=LEFT, padx=(0, 8))
         self._action_button(startup_actions, "Disable at sign-in", self.disable_startup, "secondary").pack(side=LEFT)
 
+        lifecycle = self._card(shell, "退出与重启")
+        lifecycle.pack(fill=X, pady=(0, 12))
+        self._status_label(lifecycle, self.background_text).pack(fill=X, padx=14, pady=(0, 6))
+        Label(lifecycle, text="关闭窗口只关闭界面，后台继续运行。彻底退出会同时停止后台；重启会先停止前后台再全部重新启动。",
+              bg=self.COLORS["panel"], fg=self.COLORS["muted"], wraplength=490, justify="left").pack(
+            fill=X, padx=14, pady=(0, 10))
+        lifecycle_actions = Frame(lifecycle, bg=self.COLORS["panel"])
+        lifecycle_actions.pack(fill=X, padx=14, pady=(0, 14))
+        self._action_button(lifecycle_actions, "重启（前后台）", self.restart_everything, "success").pack(side=LEFT, padx=(0, 8))
+        self._action_button(lifecycle_actions, "彻底退出", self.quit_everything, "danger").pack(side=LEFT)
+
         window.grab_set()
+        self.refresh_background_text_async()
         self.update_startup_text_async()
         self.refresh_versions_async()
 
@@ -2257,20 +2587,40 @@ class FrpUi:
         if not self.closed:
             self.ui_queue.put(callback)
 
+    def root_alive(self):
+        try:
+            return bool(self.root.winfo_exists())
+        except (RuntimeError, TclError):
+            return False
+
     def drain_ui_queue(self):
         if self.closed:
             return
-        while True:
-            try:
-                callback = self.ui_queue.get_nowait()
-            except queue.Empty:
-                break
-            try:
-                callback()
-            except TclError:
-                self.closed = True
-                return
-        self.safe_after(100, self.drain_ui_queue)
+        try:
+            while True:
+                try:
+                    callback = self.ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    callback()
+                except Exception as exc:
+                    # One failing callback (e.g. a destroyed dialog) must not stop every later UI update.
+                    if not self.root_alive():
+                        self.closed = True
+                        return
+                    self.report_ui_error(exc)
+        finally:
+            if not self.closed:
+                self.safe_after(100, self.drain_ui_queue)
+
+    def report_ui_error(self, exc):
+        text = f"{time.strftime('%H:%M:%S')} UI update failed: {type(exc).__name__}: {exc}"
+        daemon_log(self.config, text)
+        try:
+            self.log_list.insert(END, text)
+        except (AttributeError, TclError):
+            pass
 
     def log(self, text):
         def append():
@@ -2426,6 +2776,10 @@ class FrpUi:
                     validated_local_client(config)
                     validated_extra_proxies(config)
                 save_config(config)
+                if config.get("setup_pending"):
+                    stamp = config["local_client"]["restart_requested_at"]
+                    patch_applied_config(lambda applied: applied.setdefault("local_client", {}).update(
+                        enabled=enabled, restart_requested_at=stamp))
                 self.local_action_generation = getattr(self, "local_action_generation", 0) + 1
                 self.local_tunnel_active = False
                 self.config.clear()
@@ -2441,12 +2795,29 @@ class FrpUi:
     def enable_startup(self):
         threading.Thread(target=self._startup_action, args=("enable",), daemon=True).start()
 
-    def apply_persistent_services(self):
+    def apply_persistent_services(self, force=False):
         """Register the durable user task after saving service configuration."""
         if not self.configuration_ready():
             self.post_ui(self.update_setup_status)
             return
+        if not force and self.config.get("startup", {}).get("enabled") is False:
+            # The user chose "Disable at sign-in"; opening WFH or Reconnect must not undo it.
+            return
         self.enable_startup()
+
+    def persist_startup_choice(self, enabled):
+        try:
+            with self.local_action_lock:
+                config = load_config()
+                if config.get("startup", {}).get("enabled") == enabled:
+                    return
+                config.setdefault("startup", {})["enabled"] = enabled
+                save_config(config)
+                if config.get("setup_pending"):
+                    patch_applied_config(lambda applied: applied.setdefault("startup", {}).update(enabled=enabled))
+            self.config.setdefault("startup", {})["enabled"] = enabled
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            self.log(f"Unable to save the sign-in startup choice: {exc}")
 
     def disable_startup(self):
         threading.Thread(target=self._startup_action, args=("disable",), daemon=True).start()
@@ -2459,13 +2830,10 @@ class FrpUi:
         if code:
             self.log(stderr or f"Startup {action} failed.")
             if action == "enable" and not frp_supervisor_processes():
-                process = subprocess.Popen(application_command("--supervisor"), cwd=str(PROJECT_DIR),
-                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                           stderr=subprocess.DEVNULL,
-                                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-                threading.Thread(target=process.wait, daemon=True).start()
+                spawn_background("--supervisor")
                 self.log("Service supervisor started for this session; sign-in registration failed.")
         else:
+            self.persist_startup_choice(action == "enable")
             self.log(stdout or f"Startup {action} completed.")
         self.update_startup_text_async()
 
@@ -2788,6 +3156,85 @@ def maintain_wsl_services(config):
             start_wsl_services({**config, "startup": {**startup, "wsl_services": [service]}})
 
 
+class BackgroundController:
+    """Find, stop and start the persistent background (supervisor, RDP/SSH daemon, file sharing)."""
+
+    def __init__(self, config, log, wait=time.sleep):
+        self.config = config
+        self.log = log
+        self.wait = wait
+
+    def snapshot(self):
+        return {"supervisor": process_ids(frp_supervisor_processes()),
+                "daemon": process_ids(frp_daemon_processes()),
+                "files": process_ids(frp_files_processes())}
+
+    @staticmethod
+    def describe(snapshot):
+        labels = {"supervisor": "监督器", "daemon": "RDP/SSH 隧道", "files": "文件共享"}
+        parts = [f"{labels[role]} pid {', '.join(map(str, pids))}" for role, pids in snapshot.items() if pids]
+        return "；".join(parts) if parts else "后台未运行"
+
+    def _wait_until(self, predicate, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            self.wait(0.5)
+        return predicate()
+
+    def _kill(self, pids, killer, errors):
+        for pid in pids:
+            error = killer.terminate_pid(pid, allow_elevation=False)
+            if error:
+                errors.append(error)
+
+    def shutdown(self):
+        """Stop every background component of this installation. Returns a list of errors."""
+        errors = []
+        killer = FrpcDaemon(self.config, self.log, run_monitor=False)
+        # 1. Supervisor first, so it cannot resurrect the daemon or file sharing while they stop.
+        if process_ids(frp_supervisor_processes()):
+            request_background_quit()
+            self.log("已请求后台监督器退出。")
+            if not self._wait_until(lambda: not process_ids(frp_supervisor_processes()), 12):
+                self.log("监督器未响应退出请求，停止登录任务并结束进程。")
+                StartupManager(self.config).stop_task()
+                self._kill(process_ids(frp_supervisor_processes()), killer, errors)
+        # 2. File sharing: forced stop keeps the upload cache for the next start.
+        if process_ids(frp_files_processes()):
+            try:
+                FileManager(self.config, PROJECT_DIR, application_command).stop(force=True)
+            except (RuntimeError, OSError, ValueError) as exc:
+                self.log(f"文件共享无法正常停止（{exc}），将直接结束。")
+            if not self._wait_until(lambda: not process_ids(frp_files_processes()), 20):
+                self._kill(process_ids(frp_files_processes()), killer, errors)
+        # 3. RDP/SSH daemon and the frpc it manages.
+        self._kill(process_ids(frp_daemon_processes()), killer, errors)
+        self._kill(killer.managed_pids(), killer, errors)
+        clear_background_request()
+        remaining = self.snapshot()
+        if any(remaining.values()):
+            errors.append("仍在运行：" + self.describe(remaining))
+        return errors
+
+    def start(self):
+        """Start the supervisor (it brings up the daemon and file sharing)."""
+        startup = StartupManager(self.config)
+        try:
+            task_info = startup._task_info(startup.task_name()) if startup.is_supported() else None
+        except RuntimeError:
+            task_info = None
+        if (task_info and str(task_info.get("state", "")).lower() != "disabled"
+                and startup.task_matches_current_program(task_info)):
+            code, stdout, stderr = startup.start_task()
+            if code == 0:
+                return "已通过登录任务启动后台。"
+            self.log(stderr or stdout or "登录任务启动失败，改为直接启动后台。")
+        process = spawn_background("--supervisor")
+        return f"已启动后台监督器（pid {process.pid}）。"
+
+
 class ServiceSupervisor:
     def __init__(self):
         self.last_dependencies = 0
@@ -2798,11 +3245,7 @@ class ServiceSupervisor:
             return
         # Keep each subsystem independent: missing WinFsp must not stop RDP/SSH.
         if not frp_daemon_processes():
-            process = subprocess.Popen(application_command("--daemon"), cwd=str(PROJECT_DIR),
-                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL,
-                                       creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-            threading.Thread(target=process.wait, daemon=True).start()
+            spawn_background("--daemon")
             daemon_log(config, "RDP/SSH daemon started or recovered.")
         now = time.monotonic()
         if now - self.last_dependencies >= 30:
@@ -2833,15 +3276,23 @@ def run_supervisor(config):
         close_windows_handle(mutex)
         return
 
+    started = time.time()
     try:
         supervisor = ServiceSupervisor()
         while True:
+            if background_quit_requested(started):
+                # Exit 0 so the sign-in task treats this as a normal stop, not a failure to restart.
+                daemon_log(config, "Service supervisor exiting on request (quit/restart from WFH).")
+                return
             try:
-                config = load_config()
+                config = load_background_config()
                 supervisor.tick(config)
             except Exception as exc:
                 daemon_log(config, f"Service supervisor will retry: {exc}")
-            time.sleep(5)
+            for _ in range(5):
+                if background_quit_requested(started):
+                    break
+                time.sleep(1)
     finally:
         close_windows_handle(mutex)
 
@@ -2925,6 +3376,7 @@ def main():
     parser.add_argument("--check", action="store_true", help="validate config, SSH status, startup entry, and frpc config")
     parser.add_argument("--check-auto-port", action="store_true", help="validate remote port auto-allocation")
     parser.add_argument("--smoke-test", action="store_true", help="open the UI briefly, then close it automatically")
+    parser.add_argument("--after-pid", type=int, metavar="PID", help=argparse.SUPPRESS)
     parser.add_argument("--files-daemon", action="store_true", help="run private WebDAV shares and mounts")
     parser.add_argument("--files-start", action="store_true", help="start file sharing in the background")
     parser.add_argument("--files-stop", action="store_true", help="drain uploads and stop file sharing")
@@ -2932,6 +3384,9 @@ def main():
     parser.add_argument("--files-status", action="store_true", help="show file sharing status")
     parser.add_argument("--files-check", action="store_true", help="check dependencies and generated file tunnel config")
     args = parser.parse_args()
+    if args.after_pid:
+        # Restart: the previous UI must leave the single-instance registry first.
+        wait_for_process_exit(args.after_pid)
 
     background = args.supervisor or args.daemon or args.files_daemon
     control = any((args.check, args.check_auto_port, args.files_start, args.files_stop,
@@ -2955,6 +3410,10 @@ def run_application(args, parser):
     config = load_config()
     if not any((args.smoke_test, args.check, args.check_auto_port, args.files_status, args.files_check)):
         config = initialize_service_defaults(config)
+    if args.daemon or args.files_daemon or args.supervisor:
+        # Daemons keep running the last applied configuration while a draft is pending.
+        ensure_applied_snapshot()
+        config = load_background_config()
     if config.get("setup_pending") and (args.daemon or args.files_daemon):
         return
     if any((args.files_daemon, args.files_start, args.files_stop, args.files_status, args.files_check)):

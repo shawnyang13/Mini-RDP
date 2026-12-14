@@ -20,12 +20,20 @@ def text(value):
     return json.dumps(str(value), ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-def atomic_write(path, content):
+def atomic_write(path, content, attempts=10, delay=0.05):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         temporary.write_text(content, encoding="utf-8")
-        os.replace(temporary, path)
+        # Windows refuses the replace while a reader (UI/supervisor polling) holds the target open.
+        for attempt in range(attempts):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(delay * (attempt + 1))
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -373,10 +381,15 @@ class FileManager:
         if self.is_running():
             return "File sharing is already running"
         self.prepare()
+        environment = os.environ.copy()
+        # A one-file child must unpack its own bundle; the launching UI's _MEI dir vanishes on exit.
+        environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
         process = subprocess.Popen(self.application_command("--files-daemon"), cwd=str(self.root),
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, close_fds=True,
-                                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                                   env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, close_fds=True, creationflags=creationflags)
         threading.Thread(target=process.wait, daemon=True).start()
         return f"File sharing starting (PID {process.pid})"
 
@@ -399,6 +412,14 @@ class FileManager:
         state, message = "starting", "Preparing file sharing"
 
         def report():
+            try:
+                write_status()
+            except OSError:
+                # A transient status write failure must not tear down running shares and mounts.
+                if state in ("starting", "stopped", "error"):
+                    raise
+
+        def write_status():
             atomic_write(self.runtime / "status.json", json.dumps({
                 "run_id": run_id, "pid": os.getpid(), "updated": time.time(),
                 "config_signature": settings_signature(self.config),

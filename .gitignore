@@ -1,6 +1,7 @@
 *.log
 frpc-win-*.toml
 frp-ui.config.json
+frp-ui.config.applied.json
 runtime/
 tools/
 __pycache__/
