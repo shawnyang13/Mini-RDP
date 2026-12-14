@@ -107,7 +107,8 @@ class ServiceIcons(Canvas):
                 label = label[:16] + "…" + label[-16:]
             self.create_text(x + 78, y + 77, text=label, width=144, anchor="n",
                              font=("Segoe UI", 9), fill="#172033" if online else "#768293")
-            self.create_text(x + 78, y + 111, text=f'{item["service"]} · {"Connected" if online else "Disconnected"}',
+            state = "Connected" if online else "No response" if item["status"].lower() == "unreachable" else "Disconnected"
+            self.create_text(x + 78, y + 111, text=f'{item["service"]} · {state}',
                              font=("Segoe UI", 8), fill="#0f766e" if online else "#8993a1")
 
     def icon(self, x, y, service, online):

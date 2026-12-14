@@ -1142,6 +1142,7 @@ class ServiceConnectTests(unittest.TestCase):
                 "is_local": True, "local_port": 22}
         ui = self.ui(item)
         with patch.object(frp_ui, "local_port_listening", return_value=True), \
+                patch.object(frp_ui, "ssh_reachable", return_value=True), \
                 patch.object(frp_ui, "resolve_ssh_user", return_value="shawn"), \
                 patch.object(frp_ui, "ssh_terminal_command", return_value=(["wt", "ssh"], 0)) as build, \
                 self.run_threads_inline():
@@ -1149,6 +1150,16 @@ class ServiceConnectTests(unittest.TestCase):
         build.assert_called_once_with("203.0.113.5", 6001, "shawn", "SSH Terre-SSH")
         self.Popen.assert_called_once_with(["wt", "ssh"], creationflags=0)
         self.askyesno.assert_not_called()
+
+    def test_ssh_with_dead_far_end_explains_instead_of_opening_terminal(self):
+        item = {"name": "jupitor-wsl-ssh", "hostname": "Jupitor", "service": "SSH", "status": "unreachable",
+                "remote_port": 6000}
+        ui = self.ui(item)
+        with patch.object(frp_ui, "ssh_reachable", return_value=False) as probe, self.run_threads_inline():
+            ui.open_selected_service()
+        probe.assert_called_once_with("203.0.113.5", 6000, fresh=True)
+        self.Popen.assert_not_called()
+        self.assertIn("Jupitor", self.showerror.call_args.args[1])
 
     def test_offline_service_is_tried_without_confirmation(self):
         ui = self.ui({"name": "Terre-RDP", "service": "RDP", "status": "offline", "remote_port": 63380})
@@ -1202,3 +1213,43 @@ class ServiceIconClickTests(unittest.TestCase):
         icons.activate_selected()
         icons.activate_selected()
         icons.activate.assert_called_once()
+
+
+class SshProbeTests(unittest.TestCase):
+    def serve(self, payload):
+        import socket as socket_module
+        server = socket_module.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        self.addCleanup(server.close)
+        def accept():
+            connection, _ = server.accept()
+            with connection:
+                if payload:
+                    connection.sendall(payload)
+                    connection.settimeout(1)
+                    try:
+                        connection.recv(64)
+                    except OSError:
+                        pass
+        threading.Thread(target=accept, daemon=True).start()
+        return server.getsockname()[1]
+
+    def test_banner_is_read_from_a_real_sshd_like_server(self):
+        from rdp_probe import ssh_banner
+        port = self.serve(b"SSH-2.0-OpenSSH_9.6p1 Ubuntu\r\n")
+        self.assertEqual(ssh_banner("127.0.0.1", port), "SSH-2.0-OpenSSH_9.6p1 Ubuntu")
+
+    def test_tunnel_that_closes_immediately_has_no_banner(self):
+        from rdp_probe import ssh_banner
+        self.assertEqual(ssh_banner("127.0.0.1", self.serve(b"")), "")
+        self.assertEqual(ssh_banner("127.0.0.1", self.serve(b"HTTP/1.1 400\r\n")), "")
+
+    def test_probe_results_are_cached(self):
+        frp_ui.SSH_PROBES.clear()
+        self.addCleanup(frp_ui.SSH_PROBES.clear)
+        with patch.object(frp_ui, "ssh_banner", return_value="SSH-2.0-x") as banner:
+            self.assertTrue(frp_ui.ssh_reachable("h", 22))
+            self.assertTrue(frp_ui.ssh_reachable("h", 22))
+            self.assertTrue(frp_ui.ssh_reachable("h", 22, fresh=True))
+        self.assertEqual(banner.call_count, 2)

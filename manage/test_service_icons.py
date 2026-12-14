@@ -72,10 +72,22 @@ class ServiceIconStateTests(unittest.TestCase):
             {'name': 'real-RDP', 'service': 'RDP', 'status': 'online', 'remote_port': 63380},
             {'name': 'real-SSH', 'service': 'SSH', 'status': 'online', 'remote_port': 6000},
         ])
-        with patch('frp_ui.rdp_available', side_effect=lambda host, port: port == 63380):
+        with patch('frp_ui.rdp_available', side_effect=lambda host, port: port == 63380), \
+                patch('frp_ui.ssh_reachable', return_value=True):
             clients = inventory.service_clients()
         self.assertEqual([item['name'] for item in clients], ['real-RDP', 'real-SSH'])
         self.assertTrue(clients[0]['rdp_verified'])
+
+    def test_registered_ssh_without_banner_is_marked_no_response(self):
+        inventory = frp_ui.ClientInventory({'remote_server': {'public_ip': 'server.test'}})
+        inventory.dashboard_clients = Mock(return_value=[
+            {'name': 'up-SSH', 'service': 'SSH', 'status': 'online', 'remote_port': 6001},
+            {'name': 'down-SSH', 'service': 'SSH', 'status': 'online', 'remote_port': 6000},
+        ])
+        with patch('frp_ui.ssh_reachable', side_effect=lambda host, port: port == 6001):
+            clients = {item['name']: item for item in inventory.service_clients()}
+        self.assertEqual(clients['up-SSH']['status'], 'online')
+        self.assertEqual(clients['down-SSH']['status'], 'unreachable')
 
     def test_legacy_route_uses_real_host_label_and_keeps_actual_port(self):
         inventory = frp_ui.ClientInventory({'remote_server': {'public_ip': 'server.test'}})

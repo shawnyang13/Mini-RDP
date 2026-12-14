@@ -31,7 +31,7 @@ from instance_session import InstanceSession, InstanceBusy, existing_ui_command
 from ssh_password import password_login, needs_password_fallback
 from ssh_dialog import ask_ssh
 from setup_wizard import SetupWizard, setup_issues, missing as setup_value_missing
-from rdp_probe import rdp_available
+from rdp_probe import rdp_available, ssh_banner
 
 if os.name == "nt":
     import winreg
@@ -235,6 +235,25 @@ def proxy_failure_names(lower_tail, names):
         if any(bracketed in line for line in failed_lines) and name not in failed:
             failed.append(name)
     return failed
+
+
+SSH_PROBE_TTL = 60
+SSH_PROBES = {}
+SSH_PROBE_LOCK = threading.Lock()
+
+
+def ssh_reachable(host, port, fresh=False):
+    """Cached SSH banner check, so refreshes do not knock on remote sshd every few seconds."""
+    key = (str(host), str(port))
+    now = time.monotonic()
+    with SSH_PROBE_LOCK:
+        cached = SSH_PROBES.get(key)
+    if cached and not fresh and now - cached[0] < SSH_PROBE_TTL:
+        return cached[1]
+    reachable = bool(ssh_banner(host, port))
+    with SSH_PROBE_LOCK:
+        SSH_PROBES[key] = (now, reachable)
+    return reachable
 
 
 def proxy_is_online(clients, name, port):
@@ -1939,7 +1958,13 @@ class ClientInventory:
                    or item.get("remote_port")]
         host = self.config.get("remote_server", {}).get("public_ip") or self.config.get("remote_server", {}).get("ssh_host")
         def verify(item):
-            if (item.get("service") or proxy_service_label(item.get("name"), item)) != "RDP":
+            service = item.get("service") or proxy_service_label(item.get("name"), item)
+            if service == "SSH" and str(item.get("status", "")).lower() in {"online", "running", "active"}:
+                # FRP registration alone does not mean the far-end sshd answers.
+                if ssh_reachable(host, item.get("remote_port")):
+                    return dict(item, service="SSH", ssh_verified=True)
+                return dict(item, service="SSH", status="unreachable", ssh_verified=False)
+            if service != "RDP":
                 return item
             if str(item.get("status", "")).lower() not in {"online", "running", "active"}:
                 return None
@@ -3138,7 +3163,15 @@ class FrpUi:
         threading.Thread(target=self._launch_ssh, args=(dict(item), name, server, port), daemon=True).start()
 
     def _launch_ssh(self, item, name, server, port):
-        # Resolving the WSL user may take a moment; keep it off the Tk thread.
+        # Probing and resolving the WSL user may take a moment; keep them off the Tk thread.
+        if not ssh_reachable(server, port, fresh=True):
+            host = item.get("hostname") or name
+            message = (f"{name} 的 SSH 没有响应：隧道已在服务器上注册（端口 {port}），"
+                       f"但 {host} 上的 SSH 服务没有应答，通常是那台机器的 WSL 或 sshd 没有启动。\n\n"
+                       f"请在 {host} 上启动 SSH 服务后再双击连接。")
+            self.log(f"SSH to {server}:{port} ({name}) got no SSH banner; the far-end SSH service is down.")
+            self.post_ui(lambda: messagebox.showerror("SSH", message))
+            return
         user = resolve_ssh_user(self.config, item)
         try:
             command, flags = ssh_terminal_command(server, port, user, f"SSH {name}")
