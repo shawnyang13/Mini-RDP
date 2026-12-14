@@ -2711,7 +2711,7 @@ class FrpUi:
             name = "wfh-files-" + share["name"]
             configured[name] = {"name": name, "label": share["name"], "service": "FILE",
                                 "enabled": files.get("auto_start", True)}
-        # Each snapshot replaces remote records; configured local services remain visible.
+        # Each snapshot replaces remote records; local entries are kept only to identify (and hide) them.
         records = {}
         for name, item in configured.items():
             records[name] = dict(item, status="disconnected", is_local=True)
@@ -2732,9 +2732,20 @@ class FrpUi:
         if local_name in records:
             records[local_name].update(status="connected" if local_active else "disconnected",
                                        remote_port=profile.get("remote_port") if local_running else None)
-        self.service_items = sorted(unique_rdp_services(records.values()),
-                                    key=lambda item: (item.get("is_local", False), (item.get("label") or item["name"]).lower()))
+        # Only other machines are connection targets; this machine's own tunnel status lives in
+        # the "Local tunnel" card and its shares under "Files".
+        self.service_items = sorted((item for item in unique_rdp_services(records.values()) if not self.is_own_service(item)),
+                                    key=lambda item: (item.get("label") or item["name"]).lower())
         self.client_list.set_items(self.service_items)
+
+    def is_own_service(self, item):
+        if item.get("is_local"):
+            return True
+        names = {str(name).casefold() for name in getattr(self, "local_proxy_names", set())}
+        if str(item.get("name", "")).casefold() in names:
+            return True
+        hostname = str(item.get("hostname") or "").strip().casefold()
+        return bool(hostname) and hostname == str(getattr(self, "local_hostname", "")).casefold()
 
     def stop_frps(self):
         threading.Thread(target=self._service_action, args=("stop",), daemon=True).start()

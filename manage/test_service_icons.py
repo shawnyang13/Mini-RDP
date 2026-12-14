@@ -21,6 +21,21 @@ class ServiceIconStateTests(unittest.TestCase):
         self.assertFalse(any(item["name"] == "remote-SSH" for item in ui.service_items))
         self.assertFalse(any(item["name"] == "local-RDP" for item in ui.service_items))
 
+    def test_own_machine_services_are_never_listed(self):
+        ui = self.ui()
+        ui.config["extra_proxies"] = [{"name": "auto", "service": "SSH"}]
+        clients = [
+            {"name": "local-RDP", "service": "RDP", "status": "online", "rdp_verified": True},
+            {"name": "Local-SSH", "hostname": "LOCAL", "service": "SSH", "status": "online"},
+            {"name": "wfh-files-local-share", "service": "FILE", "status": "online"},
+            {"name": "remote-RDP", "hostname": "remote", "service": "RDP", "status": "online", "rdp_verified": True},
+            {"name": "remote-SSH", "hostname": "remote", "service": "SSH", "status": "online"},
+            {"name": "wfh-files-remote-share", "hostname": "remote", "service": "FILE", "status": "online"},
+        ]
+        ui.set_clients(clients, True, {"name": "local-RDP", "rdp_available": True, "remote_port": 63380}, True)
+        self.assertEqual(sorted(item["name"] for item in ui.service_items),
+                         ["remote-RDP", "remote-SSH", "wfh-files-remote-share"])
+
     def test_deleted_frps_placeholders_are_not_services(self):
         inventory = frp_ui.ClientInventory({"frps_dashboard": {"enabled": True}})
         inventory.dashboard_request = Mock(return_value=[])
@@ -31,16 +46,12 @@ class ServiceIconStateTests(unittest.TestCase):
         ])
         self.assertEqual(inventory.service_clients(), [])
 
-    def test_files_are_independent_of_disconnected_rdp_and_respect_switch(self):
+    def test_remote_files_are_independent_of_disconnected_local_rdp(self):
         ui = self.ui()
-        clients = [{"name": "wfh-files-local-share", "service": "FILE", "status": "online"}]
+        clients = [{"name": "wfh-files-remote-share", "hostname": "remote", "service": "FILE", "status": "online"}]
         ui.set_clients(clients, False, {}, False)
         share = next(item for item in ui.service_items if item["service"] == "FILE")
         self.assertEqual(share["status"], "online")
-        ui.config["files"]["auto_start"] = False
-        ui.set_clients(clients, False, {}, False)
-        share = next(item for item in ui.service_items if item["service"] == "FILE")
-        self.assertEqual(share["status"], "disconnected")
 
     def test_file_transports_collapse_and_relay_online_is_connected(self):
         inventory = frp_ui.ClientInventory({"frps_dashboard": {"enabled": True}})
@@ -109,7 +120,8 @@ class ServiceIconStateTests(unittest.TestCase):
         ui.set_clients([], False, {'rdp_available': False}, True)
         self.assertFalse(any(item['service'] == 'RDP' for item in ui.service_items))
         ui.set_clients([], False, {'rdp_available': True}, False)
-        self.assertTrue(any(item['name'] == 'local-RDP' for item in ui.service_items))
+        # The local RDP is known, but it is this machine: never a connection target.
+        self.assertFalse(any(item['name'] == 'local-RDP' for item in ui.service_items))
 
     def test_lost_rdp_response_removes_previous_real_client(self):
         ui = self.ui()

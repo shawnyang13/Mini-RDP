@@ -723,7 +723,7 @@ class RdpSessionTests(unittest.TestCase):
 
 class ClientListTests(unittest.TestCase):
     @patch("frp_ui.socket.gethostname", return_value="Jupitor")
-    def test_local_ssh_is_kept_and_local_rdp_is_not_duplicated(self, _hostname):
+    def test_own_rdp_and_ssh_are_not_listed(self, _hostname):
         ui = frp_ui.FrpUi.__new__(frp_ui.FrpUi)
         ui.client_list = Mock()
         ui.local_hostname = "jupitor"
@@ -754,15 +754,14 @@ class ClientListTests(unittest.TestCase):
             local_running=True,
         )
 
+        # This machine's own RDP and SSH are not connection targets for itself.
         rows = ui.client_list.set_items.call_args.args[0]
-        self.assertEqual(len(rows), 2)
-        self.assertTrue(any(row["service"] == "SSH" and row["name"] == "jupitor-wsl-ssh" for row in rows))
-        self.assertTrue(any(row["service"] == "RDP" and row["status"] == "connected" for row in rows))
+        self.assertEqual(rows, [])
+        self.assertTrue(ui.local_tunnel_active)
 
         ui.client_list.reset_mock()
         ui.set_clients(ui.last_clients, True, {"name": "jupitor-rdp"}, False)
-        rows = ui.client_list.set_items.call_args.args[0]
-        self.assertTrue(all(row["status"] == "disconnected" for row in rows))
+        self.assertEqual(ui.client_list.set_items.call_args.args[0], [])
         self.assertFalse(ui.local_tunnel_active)
 
 
