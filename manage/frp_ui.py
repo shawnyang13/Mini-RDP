@@ -49,7 +49,7 @@ VERSION_FILE = BUNDLE_DIR / "deploy" / "frp-version.txt"
 RCLONE_VERSION_FILE = BUNDLE_DIR / "deploy" / "rclone-version.txt"
 BUILD_INFO_FILE = BUNDLE_DIR / "deploy" / "wfh-build.json"
 APP_VERSION = "1.0.0"
-REPOSITORY_URL = "https://github.com/shawnyang13/Mini-Private-RDP"
+REPOSITORY_URL = "https://github.com/shawnyang13/Mini-RDP"
 ICON_PATH = (BUNDLE_DIR / "assets" / "wfh-app-logo.png") if FROZEN else (PROJECT_DIR / "package" / "assets" / "wfh-app-logo.png")
 CONFIG_LOCK = threading.Lock()
 
