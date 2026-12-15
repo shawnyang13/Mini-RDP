@@ -46,6 +46,10 @@ CONFIG_PATH = PROJECT_DIR / "config" / "frp-ui.config.json"
 LEGACY_CONFIG_PATH = PROJECT_DIR / "frp-ui.config.json"
 EXAMPLE_CONFIG_PATH = BUNDLE_DIR / "config" / "frp-ui.config.example.json"
 VERSION_FILE = BUNDLE_DIR / "deploy" / "frp-version.txt"
+RCLONE_VERSION_FILE = BUNDLE_DIR / "deploy" / "rclone-version.txt"
+BUILD_INFO_FILE = BUNDLE_DIR / "deploy" / "wfh-build.json"
+APP_VERSION = "1.0.0"
+REPOSITORY_URL = "https://github.com/shawnyang13/Mini-Private-RDP"
 ICON_PATH = (BUNDLE_DIR / "assets" / "wfh-app-logo.png") if FROZEN else (PROJECT_DIR / "package" / "assets" / "wfh-app-logo.png")
 CONFIG_LOCK = threading.Lock()
 
@@ -73,6 +77,69 @@ def update_summary(frps_version, frpc_version, pinned_version, latest_version):
     if latest_version:
         return f"Up to date: latest v{latest_version}    {pinned}"
     return f"Latest release unavailable    {pinned}"
+
+
+BUILD_INFO = None
+
+
+def app_build_info():
+    """Version shown in About: packaged builds carry wfh-build.json, source runs ask git."""
+    global BUILD_INFO
+    if BUILD_INFO is not None:
+        return BUILD_INFO
+    info = {"version": APP_VERSION, "commit": "", "built": "", "source": not FROZEN}
+    try:
+        data = json.loads(BUILD_INFO_FILE.read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict):
+            info.update({key: str(data.get(key) or "") for key in ("commit", "built")})
+    except (OSError, ValueError):
+        if not FROZEN and shutil.which("git"):
+            code, stdout, _ = run_command(["git", "-C", str(PROJECT_DIR), "rev-parse", "--short", "HEAD"], timeout=5)
+            if not code and stdout.strip():
+                info["commit"] = stdout.strip()
+                code, stdout, _ = run_command(["git", "-C", str(PROJECT_DIR), "status", "--porcelain"], timeout=5)
+                if not code and stdout.strip():
+                    info["commit"] += "-dirty"
+    BUILD_INFO = info
+    return info
+
+
+def app_version_text(info=None):
+    info = info or app_build_info()
+    parts = [f"v{info['version']}"]
+    if info.get("commit"):
+        parts.append(f"commit {info['commit']}")
+    parts.append(f"构建于 {info['built']}" if info.get("built") else ("源码运行" if info.get("source") else "构建时间未知"))
+    return " · ".join(parts)
+
+
+def relay_summary(config):
+    """Relay facts for About, without secrets (no token, no passwords)."""
+    remote = config.get("remote_server", {}) if isinstance(config, dict) else {}
+    local = config.get("local_client", {}) if isinstance(config, dict) else {}
+    dashboard = config.get("frps_dashboard", {}) if isinstance(config, dict) else {}
+
+    def real(value):
+        text = str(value or "").strip()
+        return "" if not text or text.startswith("YOUR_") else text
+
+    address = real(local.get("server_addr")) or real(remote.get("public_ip")) or real(remote.get("ssh_host"))
+    port = local.get("server_port")
+    ssh_host = real(remote.get("ssh_host"))
+    ssh = ""
+    if ssh_host:
+        ssh = f"{remote.get('ssh_user') or 'root'}@{ssh_host}"
+        if str(remote.get("ssh_port") or 22).strip() != "22":
+            ssh += f":{remote.get('ssh_port')}"
+    panel = ""
+    if dashboard.get("enabled", True) and real(dashboard.get("url")):
+        panel = dashboard["url"] + ("（经 SSH 隧道访问）" if dashboard.get("access", "ssh") == "ssh" else "")
+    return {
+        "address": f"{address}:{port}" if address and port else (address or "未设置"),
+        "ssh": ssh or "未设置",
+        "service": f"{remote.get('service_name') or 'frps'}（配置 {remote.get('frps_config_path') or '/etc/frp/frps.toml'}）",
+        "dashboard": panel or "未启用",
+    }
 
 
 def active_config_path():
@@ -2043,9 +2110,11 @@ class FrpUi:
         self.background_busy = False
         self.rdp_session_text = StringVar(value="RDP session: checking...")
         self.token_text = StringVar(value=self.mask_token())
-        self.frps_version_text = StringVar(value="frps: checking...")
-        self.frpc_version_text = StringVar(value="frpc: checking...")
+        self.frps_version_text = StringVar(value="检查中…")
+        self.frpc_version_text = StringVar(value="检查中…")
         self.update_text = StringVar(value="Update information: checking...")
+        self.rclone_version_text = StringVar(value="检查中…")
+        self.about_window = None
         self.config_path_text = StringVar(value=f"Editing: {active_config_path()}")
         self.local_tunnel_active = False
         self.local_status_refreshing = False
@@ -2091,37 +2160,29 @@ class FrpUi:
             fg=self.COLORS["text"],
             font=self.font_title,
         ).pack(side=LEFT, anchor="w")
-        self._action_button(header, "Settings", self.open_settings, "secondary").pack(side=RIGHT, anchor="e")
-        self._action_button(header, "Files", self.open_files, "accent").pack(side=RIGHT, padx=(0, 8))
-        Label(
-            header,
-            text="Dashboard v2",
-            bg=self.COLORS["accent"],
-            fg="#ffffff",
-            font=self.font_small,
-            padx=10,
-            pady=4,
-        ).pack(side=RIGHT, anchor="e", padx=(0, 8))
+        self._action_button(header, "Settings", self.open_settings, "accent").pack(side=RIGHT, anchor="e")
+        self._action_button(header, "About", self.open_about, "secondary").pack(side=RIGHT, padx=(0, 8))
 
-        actions = Frame(shell, bg=self.COLORS["bg"])
         Label(shell, textvariable=self.setup_status, bg=self.COLORS["bg"], fg=self.COLORS["text"],
               justify="left", anchor="w", wraplength=880).pack(fill=X, pady=(0, 10))
-        actions.pack(side=TOP, fill=X, pady=(0, 12))
-        self._action_button(actions, "Stop", self.stop_frps, "danger").pack(side=LEFT, padx=(0, 8))
-        self._action_button(actions, "Restart", self.restart_frps, "success").pack(side=LEFT, padx=(0, 8))
-        self._action_button(actions, "Reconnect", self.reconnect_local, "success").pack(side=RIGHT, padx=(8, 0))
-        self._action_button(actions, "Disconnect", self.disconnect_local, "danger").pack(side=RIGHT, padx=(8, 0))
 
         status_grid = Frame(shell, bg=self.COLORS["bg"])
         status_grid.pack(side=TOP, fill=X, pady=(0, 12))
         status_grid.columnconfigure(0, weight=1, uniform="status")
         status_grid.columnconfigure(1, weight=1, uniform="status")
 
-        server = self._card(status_grid, "Remote server")
+        # Each control sits on the card it affects: frps on the relay, frpc on this machine's tunnel.
+        server = self._card(status_grid, "Remote server", header_action=[
+            ("Restart", self.restart_frps, "success"),
+            ("Stop", self.stop_frps, "danger"),
+        ])
         server.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         self._status_label(server, self.server_text).pack(fill=X, padx=14, pady=(0, 14))
 
-        local = self._card(status_grid, "Local tunnel")
+        local = self._card(status_grid, "Local tunnel", header_action=[
+            ("Reconnect", self.reconnect_local, "success"),
+            ("Disconnect", self.disconnect_local, "danger"),
+        ])
         local.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         self._status_label(local, self.local_text).pack(fill=X, padx=14, pady=(0, 14))
 
@@ -2179,6 +2240,7 @@ class FrpUi:
         self.schedule_refresh()
         if smoke_test:
             self.root.after(100, self.open_settings)
+            self.root.after(200, self.open_about)
             self.root.after(7000, self.smoke_report_and_close)
         elif self.configuration_ready():
             threading.Thread(target=self.attach_background, daemon=True).start()
@@ -2379,19 +2441,20 @@ class FrpUi:
         config_card = self._card(shell, "连接设置")
         config_card.pack(fill=X, pady=(0, 12))
         Label(config_card, text="服务器与 SSH 登录、本机服务、连接检查及高级配置", bg=self.COLORS["panel"],
-              fg=self.COLORS["text"], wraplength=490, justify="left").pack(fill=X, padx=14, pady=(0, 10))
+              fg=self.COLORS["text"], wraplength=490, justify="left", anchor="w").pack(fill=X, padx=14, pady=(0, 10))
         config_actions = Frame(config_card, bg=self.COLORS["panel"])
         config_actions.pack(fill=X, padx=14, pady=(0, 14))
         self._action_button(config_actions, "打开连接设置", self.open_setup, "accent").pack(side=LEFT)
 
-        versions = self._card(shell, "Versions and updates")
-        versions.pack(fill=X, pady=(0, 12))
-        self._status_label(versions, self.frps_version_text).pack(fill=X, padx=14, pady=(0, 6))
-        self._status_label(versions, self.frpc_version_text).pack(fill=X, padx=14, pady=(0, 6))
-        self._status_label(versions, self.update_text).pack(fill=X, padx=14, pady=(0, 10))
-        version_actions = Frame(versions, bg=self.COLORS["panel"])
-        version_actions.pack(fill=X, padx=14, pady=(0, 14))
-        self._action_button(version_actions, "Check updates", self.refresh_versions_async, "accent").pack(side=LEFT)
+        files_card = self._card(shell, "文件共享")
+        files_card.pack(fill=X, pady=(0, 12))
+        Label(files_card, text="本机共享给其他电脑的文件夹，以及挂载到本机的远程共享（盘符）。"
+              "双击主界面里其他电脑的 FILE 图标会自动挂载。",
+              bg=self.COLORS["panel"], fg=self.COLORS["text"], wraplength=490, justify="left", anchor="w").pack(
+            fill=X, padx=14, pady=(0, 10))
+        files_actions = Frame(files_card, bg=self.COLORS["panel"])
+        files_actions.pack(fill=X, padx=14, pady=(0, 14))
+        self._action_button(files_actions, "管理共享文件夹", self.open_files, "accent").pack(side=LEFT)
 
         startup = self._card(shell, "Background services at sign-in")
         startup.pack(fill=X, pady=(0, 12))
@@ -2415,7 +2478,96 @@ class FrpUi:
         window.grab_set()
         self.refresh_background_text_async()
         self.update_startup_text_async()
+
+    def open_about(self):
+        if self.about_window is not None and self.about_window.winfo_exists():
+            self.about_window.deiconify()
+            self.about_window.lift()
+            self.about_window.focus_force()
+            return
+
+        window = Toplevel(self.root)
+        self.about_window = window
+        window.title("关于 WFH")
+        window.geometry("620x760")
+        window.minsize(520, 420)
+        window.configure(bg=self.COLORS["bg"])
+        window.transient(self.root)
+        window.protocol("WM_DELETE_WINDOW", self.close_about)
+        window.bind("<Escape>", lambda _event: self.close_about())
+
+        shell = Frame(window, bg=self.COLORS["bg"])
+        shell.pack(fill=BOTH, expand=True, padx=18, pady=16)
+        heading = Frame(shell, bg=self.COLORS["bg"])
+        heading.pack(fill=X, pady=(0, 12))
+        if getattr(self, "app_icon", None) is not None:
+            # Scale the window icon down to a heading-sized logo.
+            factor = max(1, self.app_icon.width() // 48)
+            self.about_logo = self.app_icon.subsample(factor, factor)
+            Label(heading, image=self.about_logo, bg=self.COLORS["bg"]).pack(side=LEFT, padx=(0, 12))
+        title = Frame(heading, bg=self.COLORS["bg"])
+        title.pack(side=LEFT, fill=X, expand=True)
+        Label(title, text="WFH", bg=self.COLORS["bg"], fg=self.COLORS["text"],
+              font=self.font_title, anchor="w").pack(fill=X)
+        Label(title, text="FRP Windows Manager · 远程桌面、SSH 与文件共享", bg=self.COLORS["bg"],
+              fg=self.COLORS["muted"], anchor="w").pack(fill=X)
+        self._action_button(heading, "Close", self.close_about, "secondary").pack(side=RIGHT, anchor="n")
+
+        info = app_build_info()
+        software = self._card(shell, "软件")
+        software.pack(fill=X, pady=(0, 12))
+        self._info_rows(software, [
+            ("版本", app_version_text(info)),
+            ("本机", getattr(self, "local_display_name", "") or socket.gethostname()),
+            ("程序目录", str(PROJECT_DIR)),
+            ("配置文件", str(active_config_path())),
+            ("项目主页", REPOSITORY_URL),
+        ])
+
+        relay = relay_summary(self.config)
+        server = self._card(shell, "中转服务器")
+        server.pack(fill=X, pady=(0, 12))
+        self._info_rows(server, [
+            ("frps 地址", relay["address"]),
+            ("管理 SSH", relay["ssh"]),
+            ("服务", relay["service"]),
+            ("管理面板", relay["dashboard"]),
+            ("运行状态", self.server_text),
+        ])
+
+        versions = self._card(shell, "组件版本",
+                              header_action=("检查更新", self.refresh_versions_async, "accent"))
+        versions.pack(fill=X, pady=(0, 12))
+        self._info_rows(versions, [
+            ("frps（服务器）", self.frps_version_text),
+            ("frpc（本机）", self.frpc_version_text),
+            ("rclone（文件）", self.rclone_version_text),
+            ("更新", self.update_text),
+        ])
+        # Size to the content (fonts scale with DPI), within the screen.
+        window.update_idletasks()
+        height = min(shell.winfo_reqheight() + 40, window.winfo_screenheight() - 80)
+        window.geometry(f"{max(620, shell.winfo_reqwidth() + 36)}x{height}")
         self.refresh_versions_async()
+
+    def close_about(self):
+        window = self.about_window
+        self.about_window = None
+        if window is not None and window.winfo_exists():
+            window.destroy()
+
+    def _info_rows(self, card, rows):
+        body = Frame(card, bg=self.COLORS["panel"])
+        body.pack(fill=X, padx=14, pady=(0, 12))
+        body.columnconfigure(1, weight=1)
+        for row, (name, value) in enumerate(rows):
+            Label(body, text=name, bg=self.COLORS["panel"], fg=self.COLORS["muted"], font=self.font_small,
+                  anchor="nw", justify=LEFT).grid(row=row, column=0, sticky="nw", padx=(0, 14), pady=3)
+            options = {"textvariable": value} if isinstance(value, StringVar) else {"text": value}
+            label = Label(body, bg=self.COLORS["panel"], fg=self.COLORS["text"], font=self.font_body,
+                          anchor="w", justify=LEFT, wraplength=420, **options)
+            label.grid(row=row, column=1, sticky="ew", pady=3)
+        return body
 
     def close_settings(self):
         window = self.settings_window
@@ -2429,16 +2581,31 @@ class FrpUi:
 
     def refresh_versions_async(self):
         if not self.configuration_ready():
-            self.frps_version_text.set("frps：请先完成连接设置")
-            self.frpc_version_text.set("frpc：在连接设置中选择并检查程序")
+            self.frps_version_text.set("请先完成连接设置")
+            self.frpc_version_text.set("在连接设置中选择并检查程序")
+            self.rclone_version_text.set(self.rclone_version())
+            self.update_text.set("完成连接设置后检查更新")
             return
         if self.version_refreshing:
             return
         self.version_refreshing = True
-        self.frps_version_text.set("frps: checking...")
-        self.frpc_version_text.set("frpc: checking...")
+        for variable in (self.frps_version_text, self.frpc_version_text, self.rclone_version_text):
+            variable.set("检查中…")
         self.update_text.set("Update information: checking...")
         threading.Thread(target=self._refresh_versions, daemon=True).start()
+
+    def rclone_version(self):
+        try:
+            pinned = normalize_version(RCLONE_VERSION_FILE.read_text(encoding="ascii")) if RCLONE_VERSION_FILE.exists() else ""
+        except OSError:
+            pinned = ""
+        path = resolve_path(self.config.get("files", {}).get("rclone_path") or r".\tools\rclone.exe")
+        suffix = f"    推荐 v{pinned}" if pinned else ""
+        if not path.is_file():
+            return f"未找到 {path}" + suffix
+        code, stdout, stderr = run_command([str(path), "version"], timeout=10)
+        version = normalize_version(stdout) if not code else ""
+        return (f"v{version}" if version else f"无法获取：{(stderr or stdout).strip()[:80]}") + suffix
 
     def _refresh_versions(self):
         pinned_version = ""
@@ -2455,6 +2622,7 @@ class FrpUi:
         if frps_error:
             errors.append(f"frps: {frps_error}")
 
+        frpc_path = None
         try:
             frpc_path = resolve_path(validated_local_client(self.config)["frpc_path"])
             code, stdout, stderr = run_command([str(frpc_path), "--version"])
@@ -2475,11 +2643,15 @@ class FrpUi:
         except (OSError, ValueError, json.JSONDecodeError, urllib.error.URLError) as exc:
             errors.append(f"latest release: {exc}")
 
-        frps_text = f"frps: installed v{frps_version}" if frps_version else "frps: version unavailable"
-        frpc_text = f"frpc: installed v{frpc_version}" if frpc_version else "frpc: version unavailable"
+        frps_text = f"v{frps_version}" if frps_version else "无法获取（检查 SSH 登录）"
+        frpc_text = f"v{frpc_version}" if frpc_version else "无法获取"
+        if frpc_path is not None:
+            frpc_text += f"    {frpc_path}"
+        rclone_text = self.rclone_version()
         summary = update_summary(frps_version, frpc_version, pinned_version, latest_version)
         self.post_ui(lambda: self.frps_version_text.set(frps_text))
         self.post_ui(lambda: self.frpc_version_text.set(frpc_text))
+        self.post_ui(lambda: self.rclone_version_text.set(rclone_text))
         self.post_ui(lambda: self.update_text.set(summary))
         if errors:
             self.log("Version check: " + "; ".join(errors))
@@ -2503,9 +2675,9 @@ class FrpUi:
             font=self.font_section,
             anchor="w",
         ).pack(side=LEFT, fill=X, expand=True, pady=3)
-        if header_action:
-            text, command, variant = header_action
-            self._action_button(header, text, command, variant).pack(side=RIGHT)
+        actions = header_action if isinstance(header_action, list) else ([header_action] if header_action else [])
+        for index, (text, command, variant) in enumerate(reversed(actions)):
+            self._action_button(header, text, command, variant).pack(side=RIGHT, padx=(0, 6) if index else 0)
         return frame
 
     def _status_label(self, parent, variable):
@@ -2551,6 +2723,8 @@ class FrpUi:
             self.close_config_editor()
         if self.settings_window is not None:
             self.close_settings()
+        if self.about_window is not None:
+            self.close_about()
         self.root.destroy()
 
     def request_ssh_input(self, kind, payload):
@@ -2597,6 +2771,8 @@ class FrpUi:
         print(f"SMOKE_FRPS_VERSION={self.frps_version_text.get()}", flush=True)
         print(f"SMOKE_FRPC_VERSION={self.frpc_version_text.get()}", flush=True)
         print(f"SMOKE_UPDATE={self.update_text.get()}", flush=True)
+        print(f"SMOKE_RCLONE_VERSION={self.rclone_version_text.get()}", flush=True)
+        print(f"SMOKE_APP_VERSION={app_version_text()}", flush=True)
         print(f"SMOKE_HEARTBEATS={self.tick_count}", flush=True)
         print(f"SMOKE_CLIENTS={self.client_list.size()}", flush=True)
         for index in range(self.client_list.size()):

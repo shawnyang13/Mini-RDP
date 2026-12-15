@@ -162,6 +162,42 @@ class CommandTests(unittest.TestCase):
         self.assertIn("timed out", stderr)
 
 
+class AboutInfoTests(unittest.TestCase):
+    def test_relay_summary_lists_relay_without_secrets(self):
+        config = {
+            "remote_server": {"ssh_host": "relay.test", "ssh_port": 2222, "ssh_user": "ops",
+                              "service_name": "frps", "frps_config_path": "/etc/frp/frps.toml"},
+            "local_client": {"server_addr": "203.0.113.5", "server_port": 7000, "token": "secret-token"},
+            "frps_dashboard": {"enabled": True, "access": "ssh", "url": "http://127.0.0.1:5000", "password": "pw"},
+        }
+        summary = frp_ui.relay_summary(config)
+        self.assertEqual(summary["address"], "203.0.113.5:7000")
+        self.assertEqual(summary["ssh"], "ops@relay.test:2222")
+        self.assertIn("http://127.0.0.1:5000", summary["dashboard"])
+        self.assertNotIn("secret-token", json.dumps(summary, ensure_ascii=False))
+        self.assertNotIn('"pw"', json.dumps(summary, ensure_ascii=False))
+
+    def test_relay_summary_ignores_placeholders(self):
+        config = json.loads(frp_ui.EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8"))
+        summary = frp_ui.relay_summary(config)
+        self.assertEqual(summary["address"], "未设置")
+        self.assertEqual(summary["ssh"], "未设置")
+
+    def test_version_text_uses_build_stamp_or_marks_source_run(self):
+        built = {"version": "1.0.0", "commit": "abc1234", "built": "2026-12-15 16:12", "source": False}
+        self.assertEqual(frp_ui.app_version_text(built), "v1.0.0 · commit abc1234 · 构建于 2026-12-15 16:12")
+        source = {"version": "1.0.0", "commit": "abc1234-dirty", "built": "", "source": True}
+        self.assertEqual(frp_ui.app_version_text(source), "v1.0.0 · commit abc1234-dirty · 源码运行")
+
+    def test_build_info_file_is_read(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "wfh-build.json"
+            path.write_text(json.dumps({"commit": "def5678", "built": "2026-12-15 17:00"}), encoding="utf-8")
+            with patch.object(frp_ui, "BUILD_INFO_FILE", path), patch.object(frp_ui, "BUILD_INFO", None):
+                info = frp_ui.app_build_info()
+        self.assertEqual((info["commit"], info["built"]), ("def5678", "2026-12-15 17:00"))
+
+
 class StartupManagerTests(unittest.TestCase):
     def manager(self):
         return frp_ui.StartupManager({"startup": {"name": "FRP Windows frpc Daemon"}})

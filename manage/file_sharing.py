@@ -109,7 +109,8 @@ def winfsp_installed():
         return False
 
 
-def free_drive(used, exists=os.path.exists):
+def free_drive(used, exists=None):
+    exists = exists or os.path.exists
     for letter in "ZYXWVUTSRQPONMLKJIHGFED":
         drive = f"{letter}:"
         if drive not in used and not exists(drive + "\\"):
@@ -117,7 +118,7 @@ def free_drive(used, exists=os.path.exists):
     raise ValueError("No free drive letter from D: to Z:")
 
 
-def auto_mount_entry(files, share_name, exists=os.path.exists):
+def auto_mount_entry(files, share_name, exists=None):
     """A mount for a remote share with a free drive letter and local port, using derived credentials."""
     identifier(share_name)
     entries = (files.get("shares") or []) + (files.get("mounts") or [])

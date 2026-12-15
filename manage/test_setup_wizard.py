@@ -385,6 +385,58 @@ class WizardWindowTests(unittest.TestCase):
             self.assertIs(settings.grab_current(), settings)
             ui.close_settings()
 
+    def test_header_has_only_about_and_settings_and_about_shows_relay_and_versions(self):
+        def widgets(widget, kind):
+            result = []
+            for child in widget.winfo_children():
+                if isinstance(child, kind):
+                    result.append(child)
+                result.extend(widgets(child, kind))
+            return result
+        from tkinter import Label
+        self.config["remote_server"].update(ssh_host="relay.test", ssh_user="ops", public_ip="203.0.113.5")
+        self.config["local_client"]["server_port"] = 7000
+        with patch.object(frp_ui.FrpUi, 'update_startup_text_async'), \
+                patch.object(frp_ui.FrpUi, 'drain_ui_queue'), \
+                patch.object(frp_ui.FrpUi, 'tick'), \
+                patch.object(frp_ui.FrpUi, 'schedule_refresh'), \
+                patch.object(frp_ui.FrpUi, 'refresh_versions_async') as versions, \
+                patch.object(frp_ui.FrpUi, 'apply_persistent_services'), \
+                patch.object(frp_ui.FrpUi, 'refresh_async'):
+            ui = frp_ui.FrpUi(self.tk, self.config)
+            self.addCleanup(setattr, frp_ui.password_login, 'prompt', None)
+            main = [button.cget('text') for button in widgets(self.tk, Button)]
+            for removed in ('Files', 'Dashboard v2', 'Check updates'):
+                self.assertNotIn(removed, main)
+            self.assertIn('About', main)
+            self.assertIn('Settings', main)
+            # Tunnel controls now live on the cards they act on.
+            for kept in ('Stop', 'Restart', 'Reconnect', 'Disconnect'):
+                self.assertIn(kept, main)
+
+            with patch.object(ui, 'open_files') as open_files:
+                ui.open_settings()
+                settings = [button.cget('text') for button in widgets(ui.settings_window, Button)]
+                self.assertIn('管理共享文件夹', settings)
+                self.assertNotIn('Check updates', settings)
+                versions.assert_not_called()
+                next(b for b in widgets(ui.settings_window, Button) if b.cget('text') == '管理共享文件夹').invoke()
+            open_files.assert_called_once_with()
+            ui.close_settings()
+
+            ui.open_about()
+            about = ui.about_window
+            texts = [label.cget('text') for label in widgets(about, Label)]
+            self.assertIn('server.test:7000', texts)
+            self.assertIn('ops@relay.test', texts)
+            self.assertTrue(any(text.startswith('v' + frp_ui.APP_VERSION) for text in texts))
+            self.assertFalse(any('not-a-real-secret' in str(text) for text in texts))
+            versions.assert_called_once_with()
+            ui.open_about()
+            self.assertIs(ui.about_window, about)
+            ui.close_about()
+            self.assertIsNone(ui.about_window)
+
     def test_successful_check_commits_configuration_and_enables_services(self):
         self.config["files"]["shares"] = []
         panel = self.wizard()

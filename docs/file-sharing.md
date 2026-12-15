@@ -1,6 +1,6 @@
 # 私有文件夹共享与网络盘
 
-Manager 的 **Files** 窗口提供本地目录共享和远程盘符挂载。传输使用 XTCP 点对点连接，建立连接超时后回退到 STCP，由 frps 中转。
+Settings →“文件共享”→“管理共享文件夹”打开的 **Files** 窗口提供本地目录共享和远程盘符挂载。传输使用 XTCP 点对点连接，建立连接超时后回退到 STCP，由 frps 中转。
 
 共享端和访问端都需要连接到同一台 frps，使用相同的 FRP Token。两台电脑不需要开启 RDP；文件功能使用独立的 `frpc.exe` 进程和配置，不依赖 RDP 端口分配或 SSH 管理权限。
 
@@ -28,7 +28,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\deploy\install-files-tools
 
 ## 2. 在 A 电脑共享文件夹
 
-1. 打开 Manager → **Files** → **Share folder**。
+1. 打开 Settings → 文件共享 → **管理共享文件夹** → **Share folder**。
 2. 填写唯一名称，例如 `home-documents`，通过 **Browse** 选择 `D:\Shared`；本地端口默认从 `18780` 起选取。
 3. 需要禁止修改时勾选 **Read only**；默认允许读取、上传、创建目录、重命名和删除。
 4. **Save** 后自动启用持久后台管理；也可以点击 **Start**。

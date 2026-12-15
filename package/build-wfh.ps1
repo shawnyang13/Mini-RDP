@@ -10,6 +10,7 @@ $entryPoint = Join-Path $projectRoot "manage\frp_ui.py"
 $iconPath = Join-Path $packageDir "assets\wfh-app-logo.png"
 $exampleConfigPath = Join-Path $projectRoot "config\frp-ui.config.example.json"
 $versionPath = Join-Path $projectRoot "deploy\frp-version.txt"
+$rcloneVersionPath = Join-Path $projectRoot "deploy\rclone-version.txt"
 $distPath = Join-Path $packageDir "dist"
 if ($OutputDirectory) {
     $distPath = if ([System.IO.Path]::IsPathRooted($OutputDirectory)) {
@@ -77,6 +78,20 @@ if ($LASTEXITCODE -ne 0) {
     throw "WFH dependencies are missing. Run: python -m pip install -r manage\requirements.txt"
 }
 
+# Build stamp shown in About: commit (with -dirty for uncommitted changes) and build time.
+$buildInfoDir = Join-Path $buildPath "info"
+New-Item -ItemType Directory -Path $buildInfoDir -Force | Out-Null
+$buildInfoPath = Join-Path $buildInfoDir "wfh-build.json"
+$commit = ""
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    $commit = (& git -C $projectRoot rev-parse --short HEAD 2>$null | Out-String).Trim()
+    if ($commit -and (& git -C $projectRoot status --porcelain 2>$null | Out-String).Trim()) {
+        $commit += "-dirty"
+    }
+}
+$buildInfo = [ordered]@{ commit = $commit; built = (Get-Date -Format "yyyy-MM-dd HH:mm") }
+[System.IO.File]::WriteAllText($buildInfoPath, ($buildInfo | ConvertTo-Json), (New-Object System.Text.UTF8Encoding $false))
+
 Push-Location $projectRoot
 try {
     python -m PyInstaller `
@@ -92,6 +107,8 @@ try {
         --add-data "${iconPath};assets" `
         --add-data "${exampleConfigPath};config" `
         --add-data "${versionPath};deploy" `
+        --add-data "${rcloneVersionPath};deploy" `
+        --add-data "${buildInfoPath};deploy" `
         $entryPoint
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller failed with exit code $LASTEXITCODE."
