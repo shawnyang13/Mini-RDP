@@ -1,5 +1,19 @@
 # FRP Windows RDP 一键部署包
 
+> [!IMPORTANT]
+> **使用前必读：你需要从云服务商租一台有公网 IP 地址的服务器，作为自己的中转服务器。**
+>
+> WFH 不提供任何公共服务器。所有电脑（Windows、Linux）都主动连到你自己的 FRP 中转服务器（frps），远程桌面、SSH 和文件共享都经它转发。家里或公司的电脑因此不需要公网 IP，也不用在路由器上开端口。
+>
+> - **要求**：向云服务商（阿里云、腾讯云、AWS 等）租一台带公网 IPv4 地址的 Linux 云服务器，系统带 `systemd`（Ubuntu / Debian 等都可以）。家用宽带通常没有固定公网 IP，不适合做中转。
+> - **配置**：最低配就够，例如 1 核 CPU、1–2 GB 内存。frps 本身占用很少。
+> - **费用**：入门级云服务器按年付费通常很便宜，常见每年几十到一两百元，以各云厂商当期活动价为准。
+> - **带宽**：决定远程桌面的流畅度和经中转传文件的速度。办公用 RDP 有几 Mbps 即可；文件共享会优先走点对点（XTCP），打洞失败时才经服务器中转。
+> - **地域**：选离你常用电脑近的地域，延迟更低。
+> - **安全组/防火墙**放行：管理用 SSH（22）、frps 端口（默认 7000）、RDP 端口段（默认 63380–63390）、SSH 端口段（默认 6000–6010）。
+>
+> 服务器准备好后，按 [一键安装 frps（Linux）](#一键安装-frpslinux) 部署，再在每台 Windows 上运行 WFH 填写连接设置。服务器地址、FRP Token 和 SSH 账号只保存在各电脑本地的私有配置里，不要提交到仓库。
+
 默认 RDP、SSH、Share FILE 的初始化、端口范围和编辑方式见 [WFH 默认服务](docs/default-services.md)。
 
 Linux 机器（如编译服务器）可运行 `linux/wfh_linux.py`，把 SSH 发布到同一中转，WFH 列表中即出现 `<主机名>-ssh`，双击以其声明的用户登录，见 [Linux 守护进程](docs/linux-daemon.md)。
@@ -81,7 +95,7 @@ Get-Content .\deploy\frp-version.txt
 
 ## 前置条件
 
-- 一台具有公网 IP 的 Linux 服务器，使用 `systemd`，架构为 x86-64、ARM64、
+- 一台从云服务商租用、具有公网 IP 地址的 Linux 服务器（最低配即可，见文首说明），使用 `systemd`，架构为 x86-64、ARM64、
   ARMv7、RISC-V 64 或 LoongArch 64
 - Linux 服务器已安装 `curl`、`tar`、`sha256sum` 和 `systemctl`
 - Windows Pro、Enterprise 或其他能够接受 RDP 连接的版本
