@@ -41,7 +41,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\package\build-wfh.ps1 
 
 Windows 家庭版无法作为内置 RDP 主机；组策略禁止远程桌面、管理员授权取消或端口仍未监听时，程序显示原因并保留设置窗口。若 Windows 使用自定义 RDP 端口，请在配置编辑器同步 `local_client.local_port`。仅“检查连接”和“保存草稿”不会修改 Windows 系统设置。
 
-连接设置包含“服务器与 SSH”“本机服务”“检查结果”“高级配置”四页。SSH 登录测试和忘记密码使用表单当前填写的账号；高级配置包含 JSON 编辑、重新加载及服务器 Token 管理。JSON 编辑会带入未保存的表单修改，保存后同步回表单并保持草稿状态，统一通过“检查并保存连接”应用。主窗口右上角只有 **About** 和 **Settings**：About 显示 WFH 版本（打包时写入 commit 和构建时间）、中转服务器（frps 地址、管理 SSH、服务与管理面板，不显示 Token）以及 frps/frpc/rclone 版本和更新检查；Settings 包含连接设置、文件共享、登录启动、退出与重启。frps 的 Stop/Restart 在 Remote server 卡片上，本机隧道的 Reconnect/Disconnect 在 Local tunnel 卡片上。
+连接设置包含“服务器与 SSH”“本机服务”“检查结果”“高级配置”四页。SSH 登录测试和忘记密码使用表单当前填写的账号；高级配置包含 JSON 编辑、重新加载及“更换 Token…”。更换 Token 会生成新值并显示（可复制），第 1 步打开终端 SSH 到服务器，由你在终端里输入 sudo 密码，脚本备份 frps 配置、写入新 `auth.token` 并重启 frps（WFH 不接触 sudo 密码）；第 2 步本机改用新 Token 并自动检查并保存连接。frps 重启后，其他电脑需各自在连接设置第一页填入新 Token。JSON 编辑会带入未保存的表单修改，保存后同步回表单并保持草稿状态，统一通过“检查并保存连接”应用。主窗口右上角只有 **About** 和 **Settings**：About 显示 WFH 版本（打包时写入 commit 和构建时间）、中转服务器（frps 地址、管理 SSH、服务与管理面板，不显示 Token）以及 frps/frpc/rclone 版本和更新检查；Settings 包含连接设置、文件共享、登录启动、退出与重启。frps 的 Stop/Restart 在 Remote server 卡片上，本机隧道的 Reconnect/Disconnect 在 Local tunnel 卡片上。
 
 SSH 转发和文件共享可按需勾选。文件共享需要 `rclone.exe`，挂载远端盘符还需要 WinFsp；引导提供官方下载入口。默认共享目录为当前用户目录下的 `WFH-Share`。
 

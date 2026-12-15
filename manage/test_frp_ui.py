@@ -1144,6 +1144,82 @@ class BackgroundLifecycleTests(unittest.TestCase):
         self.assertEqual(popen.call_args.kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"], "1")
 
 
+class TokenRotationCommandTests(unittest.TestCase):
+    TOKEN = "Abc_def-1234567890XYZabcdefghijklmnopqrstu"
+
+    def test_script_edits_config_and_restarts_service_with_quoted_inputs(self):
+        script = frp_ui.frps_token_script(self.TOKEN, "/etc/frp/my frps.toml", "frps")
+        self.assertIn("f='/etc/frp/my frps.toml'", script)
+        self.assertIn(f'auth.token = \\"{self.TOKEN}\\"', script.replace('"', '\\"'))
+        self.assertIn("sudo systemctl restart frps", script)
+        self.assertIn('sudo cp -p "$f" "$f.bak.$stamp"', script)
+        self.assertTrue(script.rstrip().endswith("< /dev/tty"))
+
+    def test_script_rejects_tokens_that_could_break_the_shell(self):
+        for token in ("short", "has space and more chars", "quote\"injection-xxxxxxxx", "a|b-cccccccccccccccc"):
+            with self.assertRaises(ValueError):
+                frp_ui.frps_token_script(token)
+
+    def test_terminal_command_runs_interactive_ssh_with_key_and_port(self):
+        remote = {"ssh_host": "relay.test", "ssh_user": "ops", "ssh_port": 2222, "ssh_key": "C:/keys/id"}
+        with patch.object(frp_ui, "ssh_client_path", return_value="ssh.exe"), \
+                patch.object(frp_ui.shutil, "which", return_value="wt.exe"):
+            command, flags = frp_ui.server_terminal_command(remote, "echo x | base64 -d | bash", "T")
+        self.assertEqual(command, ["wt.exe", "new-tab", "--title", "T", "ssh.exe", "-t", "-p", "2222",
+                                   "-i", "C:/keys/id", "ops@relay.test", "echo x | base64 -d | bash"])
+        self.assertEqual(flags, 0)
+        with patch.object(frp_ui, "ssh_client_path", return_value="ssh.exe"), \
+                patch.object(frp_ui.shutil, "which", return_value=None):
+            command, _ = frp_ui.server_terminal_command({"ssh_host": "relay.test", "ssh_user": "ops"}, "cmd", "T")
+        self.assertEqual(command[:3], ["cmd.exe", "/k", "ssh.exe"])
+        with self.assertRaises(ValueError):
+            frp_ui.server_terminal_command({"ssh_host": "relay.test;calc", "ssh_user": "ops"}, "cmd", "T")
+
+    def test_login_problem_reports_only_failures_newer_than_last_success(self):
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "frpc.log"
+            log.write_text("10:00 login to server success\n10:05 connect to server error: token in login doesn't match token from configuration\n",
+                           encoding="utf-8")
+            self.assertIn("Token 与服务器不一致", frp_ui.frpc_login_problem(log))
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write("10:06 login to server success, get run id\n")
+            self.assertEqual(frp_ui.frpc_login_problem(log), "")
+            self.assertEqual(frp_ui.frpc_login_problem(Path(temp) / "missing.log"), "")
+
+    def test_apply_new_token_saves_config_and_applied_snapshot_then_restarts(self):
+        ui = frp_ui.FrpUi.__new__(frp_ui.FrpUi)
+        ui.log, ui.config, ui.local_action_lock = Mock(), {}, threading.Lock()
+        ui.token_text, ui.daemon = Mock(), Mock()
+        ui.post_ui, ui.refresh_async = (lambda callback: None), Mock()
+        saved, applied = [], {"local_client": {"token": "old"}}
+        with patch.object(frp_ui, "load_config", return_value={"local_client": {"token": "old"}, "setup_pending": True}), \
+                patch.object(frp_ui, "save_config", side_effect=lambda c: saved.append(json.loads(json.dumps(c)))), \
+                patch.object(frp_ui, "patch_applied_config", side_effect=lambda update: update(applied)), \
+                patch.object(frp_ui.threading, "Thread", side_effect=lambda target, daemon: Mock(start=target)):
+            ui.apply_new_token(self.TOKEN)
+            with self.assertRaises(ValueError):
+                ui.apply_new_token("bad token")
+        self.assertEqual(saved[0]["local_client"]["token"], self.TOKEN)
+        self.assertEqual(applied["local_client"]["token"], self.TOKEN)
+        self.assertEqual(ui.config["local_client"]["token"], self.TOKEN)
+        ui.daemon.restart_tunnel_daemon.assert_called_once_with()
+
+    def test_open_token_terminal_sends_the_script_base64_encoded(self):
+        ui = frp_ui.FrpUi.__new__(frp_ui.FrpUi)
+        ui.log = Mock()
+        remote = {"ssh_host": "relay.test", "ssh_user": "ops", "frps_config_path": "/etc/frp/frps.toml", "service_name": "frps"}
+        with patch.object(frp_ui, "ssh_client_path", return_value="ssh.exe"), \
+                patch.object(frp_ui.shutil, "which", return_value="wt.exe"), \
+                patch.object(frp_ui.subprocess, "Popen") as popen:
+            ui.open_token_terminal(remote, self.TOKEN)
+        remote_command = popen.call_args.args[0][-1]
+        self.assertTrue(remote_command.startswith("echo ") and remote_command.endswith(" | base64 -d | bash"))
+        encoded = remote_command.split()[1]
+        self.assertEqual(frp_ui.base64.b64decode(encoded).decode("utf-8"),
+                         frp_ui.frps_token_script(self.TOKEN, "/etc/frp/frps.toml", "frps"))
+        self.assertNotIn(self.TOKEN, " ".join(popen.call_args.args[0]))
+
+
 class ServiceConnectTests(unittest.TestCase):
     def setUp(self):
         # Never launch real windows or modal dialogs from these tests.

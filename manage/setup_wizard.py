@@ -194,6 +194,7 @@ class SetupWizard:
         self.base_config = copy.deepcopy(app.config)
         self.remote_factory, self.run_command, self.validate = remote_factory, run_command, validate
         self.busy = False
+        self.token_dialog = None
         parent = getattr(app, "settings_window", None)
         self.window = Toplevel(parent or app.root)
         if parent is not None:
@@ -291,14 +292,11 @@ class SetupWizard:
         self.reload_button.pack(anchor="w")
         ttk.Separator(pages[3]).pack(fill="x", pady=20)
         ttk.Label(pages[3], text="服务器 Token 管理（仅服务器管理员使用）", font=("Segoe UI", 10, "bold")).pack(anchor="w")
-        ttk.Label(pages[3], text="通常填写管理员提供的现有 Token 即可。生成新 Token 只修改表单；保存草稿后才能上传。上传会修改服务器配置，仍需重启 frps 后生效。",
+        ttk.Label(pages[3], text="其他电脑只需在第一页填入管理员给的 Token。更换 Token 会生成新值，在服务器上改配置并重启 frps，"
+                  "再让本机改用新 Token；其他电脑随后各自填入新 Token。",
                   wraplength=650, justify="left").pack(anchor="w", pady=10)
-        token_actions = ttk.Frame(pages[3])
-        token_actions.pack(anchor="w")
-        self.generate_button = ttk.Button(token_actions, text="生成新 Token", command=lambda: self.values["token"].set(secrets.token_urlsafe(32)))
-        self.generate_button.pack(side="left", padx=(0, 8))
-        self.upload_button = ttk.Button(token_actions, text="上传已保存 Token", command=self.upload_saved_token)
-        self.upload_button.pack(side="left")
+        self.generate_button = ttk.Button(pages[3], text="更换 Token…", command=self.rotate_token)
+        self.generate_button.pack(anchor="w")
         navigation = ttk.Frame(body)
         navigation.pack(fill="x", pady=(12, 0))
         ttk.Button(navigation, text="上一步", command=lambda: self.move(-1)).pack(side="left")
@@ -389,16 +387,29 @@ class SetupWizard:
     def action_buttons(self):
         return (self.check_button, self.save_button, self.connect_button, self.rdp_button,
                 self.ssh_button, self.forget_button, self.config_button, self.reload_button,
-                self.generate_button, self.upload_button)
+                self.generate_button)
 
-    def upload_saved_token(self):
+    def rotate_token(self):
+        if self.busy:
+            return
+        remote = self.candidate()["remote_server"]
+        if missing(remote.get("ssh_host")) or missing(remote.get("ssh_user")):
+            messagebox.showerror("更换 Token", "请先在第一页填写 SSH 地址和账号。", parent=self.window)
+            return
+        self.token_dialog = TokenRotation(self, remote)
+
+    def use_new_token(self, token):
+        """The relay already runs the new token: save it at once (the old one can no longer log in),
+        then run the read-only checks for feedback."""
         try:
-            config = self.candidate()
-            if config["remote_server"] != self.app.config.get("remote_server", {}) or config["local_client"].get("token") != self.app.config.get("local_client", {}).get("token"):
-                raise ValueError("SSH 信息或 Token 尚未保存，请先保存草稿，再上传 Token。")
-            self.app.upload_token()
-        except ValueError as exc:
-            messagebox.showerror("服务器 Token", str(exc), parent=self.window)
+            self.app.apply_new_token(token)
+        except (ValueError, OSError, RuntimeError) as exc:
+            messagebox.showerror("更换 Token", f"未能保存新 Token：{exc}", parent=self.window)
+            return
+        self.values["token"].set(token)
+        self.base_config.setdefault("local_client", {})["token"] = token
+        self.check()
+        self.append("新 Token 已保存，后台正在重连。其他电脑请在各自的连接设置第一页填入新 Token。")
 
     def draft(self):
         if self.busy:
@@ -483,6 +494,8 @@ class SetupWizard:
     def close(self):
         if self.busy:
             return
+        if self.token_dialog is not None:
+            self.token_dialog.close()
         if getattr(self.app, "config_editor_window", None) is not None:
             self.app.close_config_editor()
         self.window.grab_release()
@@ -494,3 +507,82 @@ class SetupWizard:
         if parent is not None and parent.winfo_exists():
             parent.grab_set()
             parent.lift()
+
+
+class TokenRotation:
+    """Generate a new FRP token, apply it on the relay in a terminal (sudo answered by the user), then here."""
+
+    def __init__(self, wizard, remote):
+        self.wizard = wizard
+        self.remote = remote
+        self.token = StringVar(value=secrets.token_urlsafe(32))
+        self.status = StringVar(value="")
+        self.window = window = Toplevel(wizard.window)
+        window.title("更换 FRP Token")
+        window.transient(wizard.window)
+        window.resizable(False, False)
+        window.protocol("WM_DELETE_WINDOW", self.close)
+        body = ttk.Frame(window, padding=16)
+        body.pack(fill="both", expand=True)
+        target = f"{remote.get('ssh_user')}@{remote.get('ssh_host')}"
+        ttk.Label(body, text="新 Token（先复制保存，其他电脑要用）：").pack(anchor="w")
+        row = ttk.Frame(body)
+        row.pack(fill="x", pady=(4, 12))
+        ttk.Entry(row, textvariable=self.token, state="readonly", width=50, font=("Consolas", 10)).pack(side="left", fill="x", expand=True)
+        ttk.Button(row, text="复制", command=self.copy).pack(side="left", padx=(6, 0))
+        self.regenerate_button = ttk.Button(row, text="重新生成", command=self.regenerate)
+        self.regenerate_button.pack(side="left", padx=(6, 0))
+        ttk.Label(body, text=(
+            f"1. 在服务器上应用：打开终端 SSH 到 {target}，按提示输入 sudo 密码；终端会备份并修改 "
+            f"{remote.get('frps_config_path') or '/etc/frp/frps.toml'}，然后重启 {remote.get('service_name') or 'frps'}。\n"
+            "2. 终端显示完成后，让本机改用新 Token（自动检查并保存连接，后台随之重连）。\n\n"
+            "注意：frps 重启后，还在用旧 Token 的电脑都会断开，直到在那台电脑的“连接设置”第一页填入新 Token "
+            "并检查并保存连接。若你正通过远程桌面使用某台电脑，请先确保能在本地操作它。"),
+            wraplength=540, justify="left").pack(anchor="w")
+        actions = ttk.Frame(body)
+        actions.pack(fill="x", pady=(14, 0))
+        self.server_button = ttk.Button(actions, text="1. 在服务器上应用…", command=self.apply_on_server)
+        self.server_button.pack(side="left")
+        self.local_button = ttk.Button(actions, text="2. 服务器已更新，本机改用新 Token", command=self.use_locally)
+        self.local_button.pack(side="left", padx=8)
+        ttk.Button(actions, text="取消", command=self.close).pack(side="right")
+        ttk.Label(body, textvariable=self.status, wraplength=540, justify="left").pack(anchor="w", pady=(10, 0))
+        self.previous_grab = window.grab_current()
+        window.grab_set()
+
+    def copy(self):
+        self.window.clipboard_clear()
+        self.window.clipboard_append(self.token.get())
+        self.status.set("新 Token 已复制到剪贴板。")
+
+    def regenerate(self):
+        self.token.set(secrets.token_urlsafe(32))
+        self.status.set("已重新生成。")
+
+    def apply_on_server(self):
+        try:
+            self.wizard.app.open_token_terminal(self.remote, self.token.get())
+        except (ValueError, RuntimeError, OSError) as exc:
+            messagebox.showerror("更换 Token", f"无法打开服务器终端：{exc}", parent=self.window)
+            return
+        # The server may now hold this value: regenerating would leave the two sides different.
+        self.regenerate_button.configure(state="disabled")
+        self.status.set("已打开服务器终端。在终端中完成后，点击第 2 步。")
+
+    def use_locally(self):
+        if self.regenerate_button.instate(["!disabled"]):  # step 1 was not used
+            if not messagebox.askyesno("更换 Token", "还没有通过第 1 步更新服务器。确定服务器已经在使用这个新 Token 吗？",
+                                       parent=self.window):
+                return
+        token = self.token.get()
+        self.close()
+        self.wizard.use_new_token(token)
+
+    def close(self):
+        if self.window.winfo_exists():
+            self.window.grab_release()
+            self.window.destroy()
+        previous = self.previous_grab
+        if previous is not None and previous.winfo_exists():
+            previous.grab_set()
+        self.wizard.token_dialog = None

@@ -1235,28 +1235,6 @@ class RemoteServer:
     def frps_config_path(self):
         return self.config.get("remote_server", {}).get("frps_config_path", "/etc/frp/frps.toml")
 
-    def update_token(self, token):
-        remote = self.config.get("remote_server", {})
-        prefix = "sudo -n " if remote.get("use_sudo") else ""
-        config_path = self.frps_config_path()
-        token_b64 = base64.b64encode(token.encode("utf-8")).decode("ascii")
-        code = (
-            "import base64,json,pathlib,re,time;"
-            f"p=pathlib.Path({config_path!r});"
-            "token=base64.b64decode("
-            f"{token_b64!r}"
-            ").decode('utf-8');"
-            "line='auth.token = '+json.dumps(token);"
-            "text=p.read_text();"
-            "backup=p.with_name(p.name+'.bak.'+time.strftime('%Y%m%d%H%M%S'));"
-            "backup.write_text(text);"
-            "new,count=re.subn(r'(?m)^auth\\.token\\s*=.*$', line, text);"
-            "new = new if count else text.rstrip()+'\\n\\nauth.method = \"token\"\\n'+line+'\\n';"
-            "p.write_text(new);"
-            "print('updated '+str(p)+' backup='+str(backup))"
-        )
-        return self.ssh(f"{prefix}python3 -c {shlex.quote(code)}", timeout=15)
-
     def used_ports(self, start, end):
         command = (
             f"for p in $(seq {int(start)} {int(end)}); do "
@@ -3188,29 +3166,42 @@ class FrpUi:
         self.token_text.set(self.mask_token())
         self.log("Generated a new local token and saved frp-ui.config.json.")
 
-    def upload_token(self):
-        token = self.config.get("local_client", {}).get("token", "")
-        if not token or token == "YOUR_TOKEN":
-            messagebox.showerror("Token", "Generate or configure a token first.")
-            return
-        confirmed = messagebox.askyesno(
-            "Upload token",
-            "Upload the local token to the remote frps config? Restart frps afterward for it to take effect.",
-        )
-        if confirmed:
-            threading.Thread(target=self._upload_token, daemon=True).start()
+    def apply_new_token(self, token):
+        """The relay already runs `token`, so the old one cannot log in: switch every saved copy now
+        (also the applied snapshot a draft would otherwise keep using) and restart the tunnel."""
+        if not TOKEN_PATTERN.fullmatch(str(token or "")):
+            raise ValueError("Token 格式无效。")
+        with self.local_action_lock:
+            config = load_config()
+            stamp = time.time_ns()
+            config.setdefault("local_client", {}).update(token=token, restart_requested_at=stamp)
+            save_config(config)
+            patch_applied_config(lambda applied: applied.setdefault("local_client", {}).update(
+                token=token, restart_requested_at=stamp))
+            self.config.clear()
+            self.config.update(config)
+            self.local_action_generation = getattr(self, "local_action_generation", 0) + 1
+            self.local_tunnel_active = False
+        self.token_text.set(self.mask_token())
+        self.log("本机已改用新 Token，正在重连隧道和文件共享。")
 
-    def _upload_token(self):
-        code, stdout, stderr = self.remote.update_token(self.config.get("local_client", {}).get("token", ""))
-        if code:
-            if "PermissionError" in stderr or "Permission denied" in stderr:
-                self.log("Token upload failed: SSH user cannot read or write the remote frps config.")
-            else:
-                self.log(stderr or "Token upload failed.")
-        else:
-            self.log(stdout or "Token uploaded to remote frps config.")
-            self.log("Restart frps and reconnect local frpc for the new token to take effect.")
-        self.refresh()
+        def restart():
+            try:
+                self.daemon.restart_tunnel_daemon()
+            except Exception as exc:
+                self.log(f"重启隧道失败：{exc}")
+            finally:
+                self.post_ui(self.update_local_text_async)
+                self.refresh_async()
+        threading.Thread(target=restart, daemon=True).start()
+
+    def open_token_terminal(self, remote, token):
+        """Apply a new token on the relay in a terminal where the user answers sudo themselves."""
+        script = frps_token_script(token, remote.get("frps_config_path"), remote.get("service_name"))
+        encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
+        command, flags = server_terminal_command(remote, f"echo {encoded} | base64 -d | bash", "更换 FRP Token")
+        subprocess.Popen(command, creationflags=flags)
+        self.log("已打开服务器终端更换 Token；在终端中按提示输入 sudo 密码。")
 
     def update_local_text_async(self):
         if self.local_status_refreshing:
@@ -3238,6 +3229,11 @@ class FrpUi:
                 state = "stopped"
             port = profile.get("remote_port") or self.config.get("local_client", {}).get("remote_port") or "-"
             text = f"Local frpc: {state}    host: {socket.gethostname()}    remote port: {port}"
+            if state != "connected":
+                problem = frpc_login_problem(resolve_path(self.config.get("local_client", {}).get("log_path")
+                                                          or r".\runtime\frpc-ui.log"))
+                if problem:
+                    text = f"Local frpc: 无法登录服务器    {problem}"
             self.post_ui(lambda: self.apply_client_snapshot(
                 generation, getattr(self, "last_clients", []),
                 self.local_tunnel_active and running, profile, running))
@@ -3515,6 +3511,80 @@ def ssh_terminal_command(server, port, user, title):
     # Classic console: cmd /k keeps the window after ssh exits so its message is visible.
     flags = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
     return ["cmd.exe", "/k", ssh, "-p", str(int(port)), target], flags
+
+
+FRPC_LOGIN_FAILURES = (
+    ("token in login doesn't match", "Token 与服务器不一致：在 Settings → 连接设置第一页填入服务器当前的 Token"),
+    ("authorization failed", "服务器拒绝认证：检查 Token"),
+)
+
+
+def frpc_login_problem(log_path, tail_bytes=16384):
+    """The newest login outcome in an frpc log, when it is a failure that only the user can fix."""
+    try:
+        with open(log_path, "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - tail_bytes))
+            text = stream.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    success = text.rfind("login to server success")
+    for marker, message in FRPC_LOGIN_FAILURES:
+        if text.rfind(marker) > success:
+            return message
+    return ""
+
+
+TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{16,128}")
+SSH_HOST_PATTERN = re.compile(r"[A-Za-z0-9._:\[\]-]+")
+
+
+def frps_token_script(token, config_path="/etc/frp/frps.toml", service="frps"):
+    """Shell run on the relay in an interactive SSH session: sudo asks for its password in that terminal,
+    so WFH never handles the sudo password."""
+    if not TOKEN_PATTERN.fullmatch(str(token or "")):
+        raise ValueError("Token 只能包含字母、数字、- 和 _，长度 16–128。")
+    path = shlex.quote(str(config_path or "/etc/frp/frps.toml"))
+    unit = shlex.quote(str(service or "frps"))
+    return "\n".join([
+        f"f={path}",
+        f'echo "将更新 $f 中的 auth.token 并重启 {service}。sudo 可能要求输入此账号的密码。"',
+        'stamp=$(date +%Y%m%d%H%M%S)',
+        'if sudo cp -p "$f" "$f.bak.$stamp"; then',
+        "  if sudo grep -q '^auth\\.token' \"$f\"; then",
+        f"    sudo sed -i 's|^auth\\.token *=.*|auth.token = \"{token}\"|' \"$f\"",
+        "  else",
+        f"    printf '\\nauth.method = \"token\"\\nauth.token = \"{token}\"\\n' | sudo tee -a \"$f\" >/dev/null",
+        "  fi",
+        f"  sudo systemctl restart {unit}; sleep 2",
+        f"  if systemctl is-active --quiet {unit}; then",
+        f'    echo; echo "完成：{service} 已使用新 Token 重启。回到 WFH 点击“服务器已更新，本机改用新 Token”。"',
+        "  else",
+        f'    echo; echo "{service} 未能启动。原配置备份在 $f.bak.$stamp，可用 sudo cp 还原后重启。"',
+        "  fi",
+        "else",
+        '  echo; echo "未能修改服务器配置（sudo 失败或已取消），服务器未改动。"',
+        "fi",
+        'read -r -p "按回车关闭此窗口…" _ < /dev/tty',
+    ]) + "\n"
+
+
+def server_terminal_command(remote, remote_command, title):
+    """A terminal with an interactive SSH session (-t) to the relay that runs remote_command."""
+    host = str(remote.get("ssh_host") or "").strip()
+    user = str(remote.get("ssh_user") or "").strip()
+    if not SSH_HOST_PATTERN.fullmatch(host):
+        raise ValueError("SSH 地址无效。")
+    if user and not valid_ssh_user(user):
+        raise ValueError("SSH 账号无效。")
+    args = [ssh_client_path(), "-t", "-p", str(int(remote.get("ssh_port") or 22))]
+    if str(remote.get("ssh_key") or "").strip():
+        args += ["-i", str(remote["ssh_key"]).strip()]
+    args += [f"{user}@{host}" if user else host, remote_command]
+    terminal = shutil.which("wt")
+    if terminal:
+        return [terminal, "new-tab", "--title", title, *args], 0
+    return ["cmd.exe", "/k", *args], subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
 
 
 def local_port_listening(port, timeout=0.5):

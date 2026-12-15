@@ -437,6 +437,46 @@ class WizardWindowTests(unittest.TestCase):
             ui.close_about()
             self.assertIsNone(ui.about_window)
 
+    def test_rotate_token_applies_on_server_then_switches_this_machine(self):
+        self.app.open_token_terminal = Mock()
+        self.app.apply_new_token = Mock()
+        panel = self.wizard()
+        old = panel.values["token"].get()
+        panel.generate_button.invoke()
+        dialog = panel.token_dialog
+        token = dialog.token.get()
+        self.assertGreaterEqual(len(token), 40)
+        self.assertNotEqual(token, old)
+        self.assertEqual(panel.values["token"].get(), old)  # nothing changes until step 2
+        dialog.server_button.invoke()
+        self.app.open_token_terminal.assert_called_once()
+        remote, sent = self.app.open_token_terminal.call_args.args
+        self.assertEqual((remote["ssh_host"], remote["ssh_user"], sent), ("server.test", "alice", token))
+        self.assertTrue(dialog.regenerate_button.instate(["disabled"]))
+        with patch.object(panel, "check") as check:
+            dialog.local_button.invoke()
+        self.app.apply_new_token.assert_called_once_with(token)  # saved at once, not only after checks pass
+        check.assert_called_once_with()
+        self.assertEqual(panel.values["token"].get(), token)
+        self.assertIsNone(panel.token_dialog)
+        self.assertFalse(dialog.window.winfo_exists())
+        panel.close()
+
+    def test_rotate_token_cancel_keeps_token_and_step_two_without_step_one_asks(self):
+        self.app.open_token_terminal = Mock()
+        panel = self.wizard()
+        old = panel.values["token"].get()
+        panel.rotate_token()
+        dialog = panel.token_dialog
+        with patch("setup_wizard.messagebox.askyesno", return_value=False) as ask, patch.object(panel, "check") as check:
+            dialog.local_button.invoke()
+        ask.assert_called_once()
+        check.assert_not_called()
+        dialog.close()
+        self.assertEqual(panel.values["token"].get(), old)
+        self.app.open_token_terminal.assert_not_called()
+        panel.close()
+
     def test_successful_check_commits_configuration_and_enables_services(self):
         self.config["files"]["shares"] = []
         panel = self.wizard()
