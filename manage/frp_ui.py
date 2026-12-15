@@ -1979,6 +1979,12 @@ class ClientInventory:
                     hostname = annotations.get("hostname") or annotations.get("host") or detail.get("hostname")
                     if hostname:
                         client["hostname"] = hostname
+                    # Linux machines (linux/wfh_linux.py) advertise the account to log in with.
+                    ssh_user = str(annotations.get("ssh_user") or "").strip()
+                    if ssh_user and valid_ssh_user(ssh_user):
+                        client["ssh_user"] = ssh_user
+                    if annotations.get("platform"):
+                        client["platform"] = str(annotations["platform"])
                     if client_id:
                         client["client_id"] = client_id
                     if detail.get("clientIP"):
@@ -3468,9 +3474,10 @@ def wsl_default_user(config):
 
 
 def resolve_ssh_user(config, item):
-    """Login for an SSH service without asking: explicit config, then WSL (local), then Windows user."""
+    """Login for an SSH service without asking: this machine's ssh_users setting, the account the far end
+    advertises, then WSL (local), then the Windows user."""
     name = item.get("name")
-    configured = item.get("ssh_user") or config.get("ssh_users", {}).get(name)
+    configured = config.get("ssh_users", {}).get(name) or item.get("ssh_user")
     if configured and valid_ssh_user(str(configured)):
         return str(configured)
     if item.get("is_local"):

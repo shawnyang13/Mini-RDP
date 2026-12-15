@@ -2,6 +2,8 @@
 
 默认 RDP、SSH、Share FILE 的初始化、端口范围和编辑方式见 [WFH 默认服务](docs/default-services.md)。
 
+Linux 机器（如编译服务器）可运行 `linux/wfh_linux.py`，把 SSH 发布到同一中转，WFH 列表中即出现 `<主机名>-ssh`，双击以其声明的用户登录，见 [Linux 守护进程](docs/linux-daemon.md)。
+
 ## 打包 WFH.exe
 
 打包相关文件统一位于 `package` 目录。安装 PyInstaller 后运行：

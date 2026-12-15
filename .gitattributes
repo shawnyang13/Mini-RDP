@@ -1,6 +1,7 @@
 *.sh text eol=lf
 *.ps1 text eol=crlf
 *.py text eol=crlf
+linux/*.py text eol=lf
 *.toml text eol=lf
 *.json text eol=lf
 *.md text eol=lf
